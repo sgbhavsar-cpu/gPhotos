@@ -356,7 +356,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     if (!window.confirm(`Mark all ${toConfirm.length} unconfirmed photo${toConfirm.length === 1 ? '' : 's'} as ${selectedPerson.name}?`)) return;
     // Sequential, not Promise.all: each confirmFace mutates shared state (people/faces), and its own
     // internal yields already keep the UI responsive across however many faces this is.
-    for (const { face } of toConfirm) await libraryStore.confirmFace(face.id);
+    await libraryStore.confirmFaces(toConfirm.map(({ face }) => face.id));
     setLearningNotification(`✓ Confirmed ${toConfirm.length} photo${toConfirm.length === 1 ? '' : 's'} of ${selectedPerson.name}.`);
     setTimeout(() => setLearningNotification((curr) => curr?.startsWith('✓') ? null : curr), 4500);
   };
@@ -387,7 +387,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       setLearningNotification(`✕ Removed ${label} from ${selectedPerson.name}'s album.`);
     } else {
       setSelectedPhotoIds(new Set());
-      for (const { face } of items) if (!face.isConfirmed) await libraryStore.confirmFace(face.id);
+      await libraryStore.confirmFaces(items.filter(({ face }) => !face.isConfirmed).map(({ face }) => face.id));
       setLearningNotification(`✓ Confirmed ${label} of ${selectedPerson.name}.`);
     }
     setTimeout(() => setLearningNotification((curr) => (curr?.startsWith('✓') || curr?.startsWith('✕') ? null : curr)), 4000);

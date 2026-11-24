@@ -108,6 +108,16 @@ describe('libraryStore: "Not this person" is remembered', () => {
   const theFace = () => store.state.photos[0].faces[0];
   const savedFace = () => saves.filter((s) => s.key === 'gphotos_library_v1').flatMap((s) => s.data?.photos ?? []).flatMap((p: any) => p.faces ?? []).find((x: any) => x.id === 'f1');
 
+  it('confirmFaces confirms every face given (not just the first) and learns once', async () => {
+    const fs3 = ['f1', 'f2', 'f3'].map((id, i) => i === 0 ? store.state.faces[0] : face(id, `p${i + 1}`, unit(1, 0.01 * i), { personId: 'P' }));
+    store.state.faces = fs3;
+    store.state.photos = fs3.map((f: any) => ({ id: f.photoId, filePath: `C:\\p\\${f.photoId}.jpg`, fileName: `${f.photoId}.jpg`, fileSize: 1, dateTaken: '2026-01-01', year: 2026, month: 1, day: 1, isFavorite: false, faceScanCompleted: true, facesLocked: false, faces: [f] }));
+    const learn = vi.spyOn(store, 'propagateLearnedFaces').mockResolvedValue({ newlyAssignedCount: 0, affectedPhotosCount: 0 });
+    await store.confirmFaces(['f1', 'f2', 'f3']);
+    expect(store.state.photos.map((p: any) => p.faces[0].isConfirmed)).toEqual([true, true, true]);
+    expect(learn).toHaveBeenCalledTimes(1);
+  });
+
   it('unassigning records who the face was taken from, on the face and in what is saved', async () => {
     await store.unassignFaceFromPerson('f1');
     expect(theFace()).toMatchObject({ personId: undefined, rejectedPersonIds: ['P'] });

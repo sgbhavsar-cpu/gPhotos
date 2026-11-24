@@ -2152,7 +2152,25 @@ export class LibraryManager {
     return { success: unassigned, photoName, personName };
   }
 
-  public async confirmFace(faceId: string): Promise<{ newlyAssignedCount: number; affectedPhotosCount: number }> {
+  /** Confirm many faces at once: mark them all first, then learn once (per-face propagation reshuffles state mid-loop). */
+  public async confirmFaces(faceIds: string[]): Promise<{ newlyAssignedCount: number; affectedPhotosCount: number }> {
+    const personIds = new Set<string>();
+    for (const id of faceIds) {
+      const f = await this.confirmFace(id, true);
+      if (f) personIds.add(f);
+    }
+    const total = { newlyAssignedCount: 0, affectedPhotosCount: 0 };
+    for (const pid of personIds) {
+      const r = await this.propagateLearnedFaces(pid);
+      total.newlyAssignedCount += r.newlyAssignedCount;
+      total.affectedPhotosCount += r.affectedPhotosCount;
+    }
+    return total;
+  }
+
+  public async confirmFace(faceId: string): Promise<{ newlyAssignedCount: number; affectedPhotosCount: number }>;
+  public async confirmFace(faceId: string, markOnly: true): Promise<string | undefined>;
+  public async confirmFace(faceId: string, markOnly?: boolean): Promise<any> {
     let face = this.state.faces.find((f) => f.id === faceId);
     if (!face) {
       for (const photo of this.state.photos) {
@@ -2178,6 +2196,7 @@ export class LibraryManager {
       }
       this.recomputeFacesLockedForPhoto(face.photoId);
       this.notify();
+      if (markOnly) return face.personId;
 
       // Active learning: User confirmation anchors ground truth with 2.5x weight in centroid.
       // Automatically scan unassigned/unconfirmed library photos to improve recognition!
