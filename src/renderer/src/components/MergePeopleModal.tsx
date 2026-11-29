@@ -1,11 +1,11 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useEscapeLayer } from '../services/escapeStack';
-import { X, Merge, AlertCircle, Check, Users, ExternalLink, Loader2 } from 'lucide-react';
+import { X, Merge, Check, Loader2 } from 'lucide-react';
 import { Person, Photo } from '../../../types';
 import { FaceAvatar } from './FaceAvatar';
 import { PersonPicker } from './PersonPicker';
-import { libraryStore, getLocalPhotoUrl } from '../services/libraryStore';
-import { notifyError, notify } from '../services/notifications';
+import { libraryStore } from '../services/libraryStore';
+import { notifyError } from '../services/notifications';
 
 interface MergePeopleModalProps {
   personA: Person;
@@ -13,8 +13,8 @@ interface MergePeopleModalProps {
   allPeople: Person[];
   photos: Photo[];
   onClose: () => void;
-  onSuccess?: () => void;
-  onOpenConflictPhoto?: (photo: Photo) => void;
+  /** Called with the id of the person who remains after the merge. */
+  onSuccess?: (keptPersonId: string) => void;
 }
 
 export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
@@ -24,7 +24,6 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
   photos = [],
   onClose,
   onSuccess,
-  onOpenConflictPhoto,
 }) => {
   const candidatePeople = useMemo(
     () => (allPeople || []).filter((p) => p.id !== personA.id),
@@ -40,7 +39,10 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
     [candidatePeople, selectedPersonBId]
   );
 
-  const [nameChoice, setNameChoice] = useState<'A' | 'B' | 'custom'>('A');
+  // null = not chosen yet: keep B's name, unless that would replace a real name with an automatic "Person N".
+  const [pickedName, setNameChoice] = useState<'A' | 'B' | 'custom' | null>(null);
+  const isAutoName = (name: string) => /^Person(\s+\d+)?$/i.test(name);
+  const nameChoice = pickedName ?? (personB && isAutoName(personB.name) && !isAutoName(personA.name) ? 'A' : 'B');
   const [customName, setCustomName] = useState('');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   // mergePeople now genuinely takes real wall-clock time (clustering runs on a Web Worker — see
@@ -48,20 +50,8 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
   // still in flight could fire a second real merge call — same class of bug fixed in
   // ReassignFaceModal (§56), just via the Confirm button / onEnterOnSelected instead of PersonPicker.
   const [isMerging, setIsMerging] = useState(false);
-  const [conflictVersion, setConflictVersion] = useState(0); // bumped after a conflict fix so the check re-runs
-
-  // Check if they can merge (single photo constraint)
-  const mergeCheck = useMemo(() => {
-    if (!personB) return { canMerge: false, conflictPhotoName: undefined };
-    return libraryStore.canMergePeople(personA.id, personB.id);
-  }, [personA, personB, conflictVersion]);
-  const conflictCount = useMemo(() => (personB ? libraryStore.getMergeConflictPhotos(personA.id, personB.id).length : 0), [personA, personB, conflictVersion]);
-  const markUnknown = (who: Person, other: Person) => {
-    const n = libraryStore.markPersonUnknownWhereBothAppear(who.id, other.id);
-    setErrorMessage(null);
-    setConflictVersion((v) => v + 1);
-    if (n > 0) notify('info', `${who.name} set to unknown in ${n} photo${n === 1 ? '' : 's'}. They will be checked again when the app is idle.`);
-  };
+  // Photos holding both people: B's face stays there and A's becomes unknown.
+  const conflictCount = useMemo(() => (personB ? libraryStore.getMergeConflictPhotos(personA.id, personB.id).length : 0), [personA, personB]);
 
   // Find cover photos and faces
   const getCoverPhotoAndBox = (person: Person) => {
@@ -91,13 +81,6 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
   const submitMerge = async () => {
     if (!personB || isMerging) return;
 
-    if (!mergeCheck.canMerge) {
-      setErrorMessage(
-        `Cannot merge: both people appear together in the same photo (${mergeCheck.conflictPhotoName || 'photo'}). They cannot physically be the same person.`
-      );
-      return;
-    }
-
     let finalName = personA.name;
     if (nameChoice === 'B') finalName = personB.name;
     else if (nameChoice === 'custom') {
@@ -111,7 +94,7 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
     setIsMerging(true);
     let success = false;
     try {
-      success = await libraryStore.mergePeople(personA.id, personB.id, finalName);
+      success = await libraryStore.mergePeople(personB.id, personA.id, finalName); // A is merged into B
     } catch (err) {
       setErrorMessage('Merge operation failed — see the error notice.');
       notifyError('Merge people', err);
@@ -124,7 +107,7 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
       return;
     }
 
-    if (onSuccess) onSuccess();
+    if (onSuccess) onSuccess(personB.id);
     onClose();
   };
 
@@ -212,9 +195,7 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
                   setErrorMessage(null);
                 }}
                 // Enter picks the first match; Enter again on the already-picked person merges.
-                onEnterOnSelected={() => {
-                  if (mergeCheck.canMerge) submitMerge();
-                }}
+                onEnterOnSelected={() => submitMerge()}
                 placeholder="Type a name and press Enter — or click a person"
                 listMaxHeight={230}
                 columnMinWidth={200}
@@ -366,125 +347,25 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
             </div>
           )}
 
-          {/* Validation Info or Conflict Alert */}
           {personB && (
-            <div>
-              {mergeCheck.canMerge ? (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    fontSize: '0.8rem',
-                    color: 'var(--accent-emerald)',
-                    padding: '8px 12px',
-                    backgroundColor: 'rgba(16, 185, 129, 0.1)',
-                    borderRadius: 'var(--radius-sm)',
-                  }}
-                >
-                  <Check size={16} />
-                  <span>
-                    Valid merge! All photos from both people will be unified into one virtual album.
-                  </span>
-                </div>
-              ) : (
-                <div
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: '10px',
-                    padding: '12px 14px',
-                    backgroundColor: 'rgba(244, 63, 94, 0.08)',
-                    borderRadius: 'var(--radius-md)',
-                    border: '1px solid rgba(244, 63, 94, 0.3)',
-                  }}
-                >
-                  <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', fontSize: '0.8rem', color: 'var(--accent-rose)' }}>
-                    <AlertCircle size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
-                    <div>
-                      Cannot merge: both <strong>{personA.name}</strong> and <strong>{personB.name}</strong> appear in photo <strong>{mergeCheck.conflictPhotoName}</strong>. A single photo cannot contain two faces of the same person.
-                    </div>
-                  </div>
-
-                  {conflictCount > 0 && personB && (
-                    <div data-testid="merge-conflict-fix" style={{ display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '0.78rem', color: 'var(--text-secondary)' }}>
-                      <div>{conflictCount === 1 ? 'This is the only photo' : `This happens in ${conflictCount} photos`}. Instead of fixing them one by one, set one person back to <em>unknown</em> in {conflictCount === 1 ? 'it' : 'all of them'}; the faces are checked again when the app is idle.</div>
-                      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                        <button type="button" className="btn btn-secondary" data-testid="mark-b-unknown" onClick={() => markUnknown(personB, personA)}>Mark {personB.name} as unknown in {conflictCount === 1 ? 'it' : 'these photos'}</button>
-                        <button type="button" className="btn btn-ghost" data-testid="mark-a-unknown" onClick={() => markUnknown(personA, personB)}>Mark {personA.name} instead</button>
-                      </div>
-                    </div>
-                  )}
-
-                  {mergeCheck.conflictPhoto && (
-                    <div
-                      onClick={() => {
-                        if (onOpenConflictPhoto && mergeCheck.conflictPhoto) {
-                          onOpenConflictPhoto(mergeCheck.conflictPhoto);
-                          onClose();
-                        }
-                      }}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '12px',
-                        padding: '8px 12px',
-                        borderRadius: 'var(--radius-sm)',
-                        backgroundColor: 'rgba(15, 23, 42, 0.85)',
-                        border: '1px solid rgba(244, 63, 94, 0.25)',
-                        cursor: onOpenConflictPhoto ? 'pointer' : 'default',
-                        transition: 'all 0.15s ease-in-out',
-                      }}
-                      className="conflict-photo-card"
-                      title="Click to open this photo in Lightbox to change or reassign one of the faces and resolve conflict"
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', minWidth: 0, flex: 1 }}>
-                        <img
-                          src={getLocalPhotoUrl(mergeCheck.conflictPhoto.filePath, mergeCheck.conflictPhoto.originalRemotePath, false)}
-                          alt={mergeCheck.conflictPhoto.fileName}
-                          style={{
-                            width: '44px',
-                            height: '44px',
-                            objectFit: 'cover',
-                            borderRadius: '4px',
-                            flexShrink: 0,
-                            border: '1px solid rgba(255,255,255,0.1)',
-                          }}
-                        />
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div style={{ fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-primary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {mergeCheck.conflictPhoto.fileName}
-                          </div>
-                          <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
-                            Click to open in Lightbox & fix face assignment
-                          </div>
-                        </div>
-                      </div>
-
-                      {onOpenConflictPhoto && (
-                        <div
-                          style={{
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '5px',
-                            fontSize: '0.75rem',
-                            fontWeight: 600,
-                            color: 'var(--accent-primary)',
-                            padding: '4px 8px',
-                            borderRadius: '4px',
-                            backgroundColor: 'rgba(59, 130, 246, 0.12)',
-                            flexShrink: 0,
-                          }}
-                        >
-                          <span>Fix Face</span>
-                          <ExternalLink size={13} />
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )}
+            <div
+              data-testid="merge-summary"
+              style={{
+                display: 'flex',
+                alignItems: 'flex-start',
+                gap: '8px',
+                fontSize: '0.8rem',
+                color: 'var(--accent-emerald)',
+                padding: '8px 12px',
+                backgroundColor: 'rgba(16, 185, 129, 0.1)',
+                borderRadius: 'var(--radius-sm)',
+              }}
+            >
+              <Check size={16} style={{ flexShrink: 0, marginTop: '2px' }} />
+              <span>
+                All photos of {personA.name} move to {personB.name}.
+                {conflictCount > 0 && ` Both are in ${conflictCount} photo${conflictCount === 1 ? '' : 's'}: there ${personB.name} stays and the face marked ${personA.name} becomes unknown.`}
+              </span>
             </div>
           )}
 
@@ -510,7 +391,7 @@ export const MergePeopleModal: React.FC<MergePeopleModalProps> = ({
             <button
               type="submit"
               className="btn btn-primary"
-              disabled={!mergeCheck.canMerge || !personB || isMerging}
+              disabled={!personB || isMerging}
               style={{ fontSize: '0.85rem', padding: '8px 20px', gap: '6px' }}
             >
               {isMerging ? <Loader2 size={16} className="animate-spin" /> : <Merge size={16} />}

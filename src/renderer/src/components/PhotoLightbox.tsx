@@ -46,6 +46,8 @@ import {
   BookImage,
   Star
 } from 'lucide-react';
+import { Ban } from 'lucide-react';
+import { isIgnoredFace } from '../../../types';
 import { Photo, Person, DetectedFace, LocationMetadata } from '../../../types';
 import { libraryStore, getLocalPhotoUrl } from '../services/libraryStore';
 import { getEntry as getPhotoContentEntry, ensureLoaded as ensurePhotoContentLoaded } from '../services/photoContentCache';
@@ -115,6 +117,9 @@ interface PhotoLightboxProps {
   skipLibrarySync?: boolean;
 }
 
+/** Viewer toolbar choices, kept while the app runs. At start: cached image, face boxes off. */
+const session = { preview: true, showFaces: false, oneDriveRoots: [] as string[] };
+
 export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   photo,
   allPhotos = [],
@@ -162,7 +167,14 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   useEffect(() => setVideoFailed(false), [photo.id]);
   const [showMobileActions, setShowMobileActions] = useState(false);
   // Default off: face marker boxes are an opt-in overlay, not something every photo should open with.
-  const [showFaces, setShowFaces] = useState(false);
+  // Opens the way the toolbar button was last left (off when the app starts). A face scan or tagging may switch the boxes on
+  // for the photo in front of you; only the button changes what the next photo does.
+  const [showFaces, setShowFaces] = useState(session.showFaces);
+  useEffect(() => setShowFaces(session.showFaces), [photo.id]);
+  const toggleShowFaces = () => {
+    session.showFaces = !showFaces;
+    setShowFaces(session.showFaces);
+  };
   const [hoveredFaceId, setHoveredFaceId] = useState<string | null>(null);
   const [reassignFace, setReassignFace] = useState<{
     face: DetectedFace;
@@ -393,7 +405,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   // A browser session starts on the user's remembered choice (preview on a phone by default) so the first photo does not
   // load the full-resolution original just to be replaced by the preview a moment later.
   const [fallbackToThumbnail, setFallbackToThumbnail] = useState(() => {
-    if (!isBrowserMode()) return false;
+    if (!isBrowserMode()) return session.preview && !!photo.isVirtual && !!photo.originalRemotePath && isOneDriveBackedPath(photo.originalRemotePath, session.oneDriveRoots);
     let saved: string | null = null;
     try { saved = localStorage.getItem('gphotos_viewer_quality'); } catch {}
     return saved ? saved === 'preview' : isMobile;
@@ -404,9 +416,8 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
   // simply browsing through the lightbox doesn't hydrate every OneDrive
   // file it passes over. A toolbar toggle lets the user explicitly ask for
   // the real full-resolution original when they actually need it.
-  // Once the user explicitly toggles the full-res/cached preference below,
-  // remember their choice across next/prev navigation instead of resetting
-  // to the OneDrive-backed default on every photo change.
+  // On the desktop the toolbar button's last choice (session.preview) holds until the app closes.
+  // In a phone / browser session this ref carries the user's saved choice instead.
   const userFallbackPreference = useRef<boolean | null>(null);
   // In a phone / browser session the choice between the cached preview and the full-resolution original is the user's
   // (it costs mobile data), is remembered, and a phone defaults to the lighter preview until they ask for more.
@@ -448,10 +459,13 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
       setDownloading(false);
     }
   };
-  const [oneDriveRoots, setOneDriveRoots] = useState<string[]>([]);
+  const [oneDriveRoots, setOneDriveRoots] = useState<string[]>(session.oneDriveRoots);
   useEffect(() => {
     window.electronAPI?.getOneDriveStatus?.().then((status) => {
-      if (status?.detectedRoots) setOneDriveRoots(status.detectedRoots);
+      if (status?.detectedRoots) {
+        session.oneDriveRoots = status.detectedRoots;
+        setOneDriveRoots(status.detectedRoots);
+      }
     }).catch(() => {});
   }, []);
   const isOneDriveBacked = !!(photo.isVirtual && photo.originalRemotePath && isOneDriveBackedPath(photo.originalRemotePath, oneDriveRoots));
@@ -509,13 +523,10 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
     setIsEditingLocation(false);
     setIsLightboxImgLoaded(false);
     setLightboxImgError(false);
-    // Default to the cached thumbnail for a OneDrive-backed photo (avoid
-    // hydrating it just by browsing past it); every other source keeps
-    // showing full-resolution by default, unchanged from before. Once the
-    // user has explicitly toggled the preference, honor that choice instead
-    // of resetting to the default on every next/prev navigation.
+    // A OneDrive-backed photo starts on the cached thumbnail (avoids downloading it just by browsing past) until the user
+    // switches with the toolbar button; photos without that button show full resolution.
     setFallbackToThumbnail(
-      userFallbackPreference.current !== null ? userFallbackPreference.current : isOneDriveBacked
+      userFallbackPreference.current !== null ? userFallbackPreference.current : isOneDriveBacked && session.preview
     );
   }, [photo.id, isOneDriveBacked]);
 
@@ -1297,7 +1308,11 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
     libraryStore.deleteFaceDetection(faceId);
   };
 
-  const unknownFaceCount = (photo.faces || []).filter((f) => {
+  // Ignored faces are not shown anywhere on the photo.
+  const shownFaces = (photo.faces || []).filter((f) => !isIgnoredFace(f));
+  const ignoredCount = (photo.faces?.length || 0) - shownFaces.length;
+
+  const unknownFaceCount = shownFaces.filter((f) => {
     if (!f.personId) return true;
     const person = libraryStore.getState().people.find((p) => p.id === f.personId);
     return !person || /^Person(\s+\d+)?$/i.test(person.name);
@@ -1625,11 +1640,10 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
           {isOneDriveBacked && isOriginalAvailable && (
             <button
               className={`btn btn-icon ${fallbackToThumbnail ? 'btn-ghost' : 'btn-secondary'}`}
-              onClick={() => setFallbackToThumbnail((prev) => {
-                const next = !prev;
-                userFallbackPreference.current = next;
-                return next;
-              })}
+              onClick={() => {
+                session.preview = !fallbackToThumbnail;
+                setFallbackToThumbnail(session.preview);
+              }}
               title={
                 fallbackToThumbnail
                   ? 'Showing cached thumbnail (tap to load the full-resolution OneDrive original)'
@@ -1637,6 +1651,16 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
               }
             >
               {fallbackToThumbnail ? <Cloud size={18} /> : <CloudOff size={18} />}
+            </button>
+          )}
+
+          {shownFaces.length > 0 && (
+            <button
+              className={`btn btn-icon ${showFaces ? 'btn-secondary' : 'btn-ghost'}`}
+              onClick={toggleShowFaces}
+              title={showFaces ? 'Hide face tag overlays' : 'Show face tag overlays'}
+            >
+              {showFaces ? <Eye size={18} /> : <EyeOff size={18} />}
             </button>
           )}
 
@@ -1699,16 +1723,6 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
               title={isTaggingMode ? 'Cancel manual tagging' : 'Manually tag a person by drawing a box on the photo'}
             >
               <Crop size={18} />
-            </button>
-          )}
-
-          {photo.faces && photo.faces.length > 0 && (
-            <button
-              className={`btn btn-icon ${showFaces ? 'btn-secondary' : 'btn-ghost'}`}
-              onClick={() => setShowFaces(!showFaces)}
-              title={showFaces ? 'Hide face tag overlays' : 'Show face tag overlays'}
-            >
-              {showFaces ? <Eye size={18} /> : <EyeOff size={18} />}
             </button>
           )}
 
@@ -2340,8 +2354,8 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
             })()}
 
             {/* Face Bounding Box Overlays (Locked to transformed stage) */}
-            {showFaces && imgRef.current && photo.faces && (
-              photo.faces.map((face) => {
+            {showFaces && imgRef.current && (
+              shownFaces.map((face) => {
                 // A detection without a bounding box can't be drawn (and would throw below).
                 if (!face.box) return null;
                 const imgElem = imgRef.current!;
@@ -2472,6 +2486,13 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
                           style={{ cursor: 'pointer', display: 'flex', alignItems: 'center' }}
                         >
                           <UserCheck size={13} color="#3b82f6" />
+                        </span>
+                        <span
+                          onClick={(e) => { e.stopPropagation(); libraryStore.ignoreFaces([face.id]); }}
+                          title="Ignore this face: hide it and never use it for recognition"
+                          style={{ cursor: 'pointer', display: 'flex', alignItems: 'center' }}
+                        >
+                          <Ban size={13} color="#94a3b8" />
                         </span>
                         <span
                           onClick={(e) => handleDeleteDetection(face.id, e)}
@@ -3193,7 +3214,7 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '12px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                   <span style={{ fontSize: '0.85rem', fontWeight: 700, textTransform: 'uppercase', color: 'var(--text-muted)' }}>
-                    People ({photo.faces?.length || 0})
+                    People ({shownFaces.length})
                   </span>
                   {photo.facesLocked && (
                     <span
@@ -3299,9 +3320,9 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
                 </div>
               </div>
 
-              {photo.faces && photo.faces.length > 0 ? (
+              {shownFaces.length > 0 ? (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-                  {[...photo.faces]
+                  {[...shownFaces]
                     .sort((a, b) => getFaceSortRank(a) - getFaceSortRank(b))
                     .map((face) => {
                     const person = people.find((p) => p.id === face.personId);
@@ -3446,6 +3467,16 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
 
                           <button
                             className="btn btn-ghost btn-icon"
+                            style={{ width: '26px', height: '26px', padding: 0, color: 'var(--text-muted)' }}
+                            onClick={(e) => { e.stopPropagation(); libraryStore.ignoreFaces([face.id]); }}
+                            title="Ignore this face: hide it and never use it for recognition"
+                            aria-label="Ignore this face"
+                          >
+                            <Ban size={14} />
+                          </button>
+
+                          <button
+                            className="btn btn-ghost btn-icon"
                             style={{ width: '26px', height: '26px', padding: 0, color: 'var(--accent-rose)' }}
                             onClick={(e) => handleDeleteDetection(face.id, e)}
                             title="Delete Face Detection Box Completely"
@@ -3459,7 +3490,15 @@ export const PhotoLightbox: React.FC<PhotoLightboxProps> = ({
                 </div>
               ) : (
                 <div style={{ fontSize: '0.8rem', color: 'var(--text-muted)' }}>
-                  {photo.isVideo ? 'No people tagged in this video yet — use Add to tag someone.' : 'No faces detected in this photo yet.'}
+                  {photo.isVideo ? 'No people tagged in this video yet — use Add to tag someone.' : ignoredCount > 0 ? 'No other faces in this photo.' : 'No faces detected in this photo yet.'}
+                </div>
+              )}
+              {ignoredCount > 0 && (
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '10px', fontSize: '0.75rem', color: 'var(--text-muted)' }}>
+                  <span>{ignoredCount} ignored face{ignoredCount === 1 ? '' : 's'}</span>
+                  <button className="btn btn-ghost" data-testid="restore-ignored-faces" style={{ fontSize: '0.75rem', padding: '2px 8px' }} onClick={() => libraryStore.restoreIgnoredFaces(photo.id)}>
+                    Restore
+                  </button>
                 </div>
               )}
             </div>

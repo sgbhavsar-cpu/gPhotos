@@ -1,4 +1,5 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { useEscapeLayer } from '../services/escapeStack';
 import { Check, FolderPlus, Layers } from 'lucide-react';
 import type { AlbumChapter } from '../../../types';
 
@@ -23,6 +24,24 @@ export const ChapterPicker: React.FC<ChapterPickerProps> = ({ chapters, currentC
   const [creating, setCreating] = useState(false);
   const [newTitle, setNewTitle] = useState('');
 
+  const listRef = useRef<HTMLDivElement>(null);
+  useEscapeLayer(true, onClose);
+  // Start on the current chapter, so Enter repeats it; give the focus back on closing.
+  useEffect(() => {
+    const before = document.activeElement as HTMLElement | null;
+    listRef.current?.querySelector<HTMLButtonElement>('button[data-current="true"]')?.focus();
+    return () => before?.focus?.();
+  }, []);
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === 'Tab') return;
+    e.stopPropagation(); // the photo viewer must not move to the next photo
+    if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return;
+    e.preventDefault();
+    const rows = Array.from(listRef.current?.querySelectorAll<HTMLButtonElement>('button') ?? []);
+    const at = rows.indexOf(document.activeElement as HTMLButtonElement);
+    rows[(at + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length]?.focus();
+  };
+
   const rowStyle = (active: boolean): React.CSSProperties => ({
     display: 'flex', alignItems: 'center', gap: '8px', width: '100%', textAlign: 'left',
     padding: '8px 12px', border: 'none', borderRadius: 'var(--radius-md)', cursor: 'pointer',
@@ -33,6 +52,8 @@ export const ChapterPicker: React.FC<ChapterPickerProps> = ({ chapters, currentC
     <>
       <div style={{ position: 'fixed', inset: 0, zIndex: 1200 }} onClick={onClose} />
       <div
+        ref={listRef}
+        onKeyDown={onKeyDown}
         style={{
           position: 'absolute', zIndex: 1201, minWidth: '220px', maxWidth: '280px',
           backgroundColor: 'var(--bg-surface-elevated)', border: '1px solid var(--border-subtle)',
@@ -42,13 +63,13 @@ export const ChapterPicker: React.FC<ChapterPickerProps> = ({ chapters, currentC
         }}
         onClick={(e) => e.stopPropagation()}
       >
-        <button type="button" style={rowStyle(!currentChapterId)} onClick={() => onPick(null)}>
+        <button type="button" data-current={!currentChapterId} style={rowStyle(!currentChapterId)} onClick={() => onPick(null)}>
           <Layers size={14} color="var(--text-muted)" />
           <span style={{ flex: 1 }}>No chapter</span>
           {!currentChapterId && <Check size={14} color="var(--accent-primary)" />}
         </button>
         {chapters.map((c) => (
-          <button key={c.id} type="button" style={rowStyle(currentChapterId === c.id)} onClick={() => onPick(c.id)}>
+          <button key={c.id} type="button" data-current={currentChapterId === c.id} style={rowStyle(currentChapterId === c.id)} onClick={() => onPick(c.id)}>
             <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
             {currentChapterId === c.id && <Check size={14} color="var(--accent-primary)" />}
           </button>

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Check, Plus, Search, Layers, ArrowLeft } from 'lucide-react';
 import type { Album, AlbumChapter } from '../../../types';
+import { useListKeys, scrollIntoViewRef } from './listKeys';
 
 /** The catch-all bucket a bulk "Add to Album" lands in when the user doesn't pick a specific
  *  chapter — found by name (case-insensitively) if the album already has one, created otherwise. */
@@ -56,23 +57,33 @@ export const ChapterSelectStep: React.FC<ChapterSelectStepProps> = ({
   const hasExactTitle = trimmed !== '' && chapters.some((c) => c.title.toLowerCase() === trimmed.toLowerCase());
   const offerCreate = trimmed !== '' && !hasExactTitle;
 
+  // Rows the arrows walk through: "Create new chapter" (when offered), "Others", then the chapters listed.
+  const createRows = offerCreate ? 1 : 0;
+  const othersIndex = createRows;
+  const firstIndex = first ? rankedForDisplay.findIndex((c) => c.id === first.id) : -1;
+  const defaultIndex = !trimmed ? othersIndex : first ? (firstIndex >= 0 ? othersIndex + 1 + firstIndex : othersIndex) : 0;
+  const keys = useListKeys(createRows + 1 + rankedForDisplay.length, defaultIndex, query);
+  const createHighlighted = offerCreate && keys.active === 0;
+  const othersHighlighted = keys.active === othersIndex;
+  const highlighted: AlbumChapter | undefined = keys.active > othersIndex ? rankedForDisplay[keys.active - othersIndex - 1] : undefined;
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation(); // keep the gallery's own keyboard shortcuts from seeing typing
+    if (keys.onArrow(e)) return;
+    if (e.key === 'Backspace' && !query) { e.preventDefault(); onBack(); return; } // empty box: back to the albums
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
     e.preventDefault();
-    if (!trimmed) {
-      onPickChapter(null); // nothing typed — the "Others" fallback
-      return;
-    }
-    if (first) onPickChapter(first.id);
-    else onCreateChapter(trimmed);
+    if (createHighlighted) onCreateChapter(trimmed);
+    else if (highlighted) onPickChapter(highlighted.id);
+    // "Others": with a typed name this row stands for a real chapter of that name, if there is one.
+    else onPickChapter(trimmed && first ? first.id : null);
   };
 
-  const hint = !trimmed
-    ? `Press Enter to add to "${OTHERS_CHAPTER_TITLE}"`
-    : first
-      ? `Press Enter to choose "${first.title}"`
-      : `No match — press Enter to create a new chapter named "${trimmed}"`;
+  const hint = createHighlighted
+    ? `${first ? 'Press' : 'No match — press'} Enter to create a new chapter named "${trimmed}"`
+    : highlighted
+      ? `Press Enter to choose "${highlighted.title}"`
+      : `Press Enter to add to "${OTHERS_CHAPTER_TITLE}"`;
 
   const rowStyle = (emphasised: boolean): React.CSSProperties => ({
     display: 'flex', alignItems: 'center', gap: '10px', width: '100%', textAlign: 'left',
@@ -116,10 +127,12 @@ export const ChapterSelectStep: React.FC<ChapterSelectStepProps> = ({
           <button
             type="button"
             data-testid="chapter-select-create"
+            data-highlighted={createHighlighted ? 'true' : undefined}
+            ref={createHighlighted ? scrollIntoViewRef : undefined}
             onClick={() => onCreateChapter(trimmed)}
             style={{
               ...rowStyle(false),
-              border: '1px dashed var(--accent-primary)', backgroundColor: 'rgba(59, 130, 246, 0.06)', color: 'var(--accent-primary)', fontWeight: 700,
+              border: createHighlighted ? '2px solid var(--accent-primary)' : '1px dashed var(--accent-primary)', backgroundColor: createHighlighted ? 'rgba(59, 130, 246, 0.18)' : 'rgba(59, 130, 246, 0.06)', color: 'var(--accent-primary)', fontWeight: 700,
             }}
           >
             <Plus size={16} />
@@ -127,19 +140,19 @@ export const ChapterSelectStep: React.FC<ChapterSelectStepProps> = ({
           </button>
         )}
 
-        <button type="button" data-testid="chapter-select-others" onClick={() => onPickChapter(null)} style={rowStyle(!trimmed)}>
+        <button type="button" data-testid="chapter-select-others" data-highlighted={othersHighlighted ? 'true' : undefined} ref={othersHighlighted ? scrollIntoViewRef : undefined} onClick={() => onPickChapter(null)} style={rowStyle(othersHighlighted)}>
           <Layers size={16} color="var(--text-muted)" />
           <span style={{ flex: 1, fontWeight: 600 }}>{OTHERS_CHAPTER_TITLE}</span>
-          {!trimmed && <Check size={14} color="var(--accent-primary)" />}
+          {othersHighlighted && <Check size={14} color="var(--accent-primary)" />}
         </button>
 
         {rankedForDisplay.map((c) => {
           const isFirstMatch = first?.id === c.id;
           return (
-            <button key={c.id} type="button" data-testid="chapter-select-card" data-first-match={isFirstMatch ? 'true' : undefined} onClick={() => onPickChapter(c.id)} style={rowStyle(isFirstMatch)}>
+            <button key={c.id} type="button" data-testid="chapter-select-card" data-first-match={isFirstMatch ? 'true' : undefined} data-highlighted={highlighted?.id === c.id ? 'true' : undefined} ref={highlighted?.id === c.id ? scrollIntoViewRef : undefined} onClick={() => onPickChapter(c.id)} style={rowStyle(highlighted?.id === c.id)}>
               <span style={{ flex: 1, fontWeight: isFirstMatch ? 700 : 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{c.title}</span>
               <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{c.photoIds.length}</span>
-              {isFirstMatch && <Check size={14} color="var(--accent-primary)" />}
+              {highlighted?.id === c.id && <Check size={14} color="var(--accent-primary)" />}
             </button>
           );
         })}

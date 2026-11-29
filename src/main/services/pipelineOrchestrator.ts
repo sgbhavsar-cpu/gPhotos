@@ -405,7 +405,9 @@ export async function detectFacesForPhoto(
   if (fast) {
     ({ people, faces: updatedFaces, changedPeople } = fast);
   } else {
-    const existingFaces = (cache ? cache.faces : getAllFaces(db)).filter((f) => f.photoId !== photoId);
+    // Unknown faces elsewhere are left out: only this photo's faces are saved below, so grouping them here would raise
+    // people's counts (which are saved) for faces that stay unknown in the database.
+    const existingFaces = (cache ? cache.faces : getAllFaces(db)).filter((f) => f.photoId !== photoId && f.personId);
     const existingPeople = cache ? cache.people : getAllPeople();
     ({ people, updatedFaces } = clusterFaces([...existingFaces, ...newFaces], existingPeople));
     // Only the people this photo actually changed — see peopleNeedingWrite.
@@ -418,6 +420,8 @@ export async function detectFacesForPhoto(
   const revBeforeOwnWrite = getFacesPeopleRevision();
   replaceFacesForPhoto(photoId, thisPhotoFaces, false, db);
   if (changedPeople.length > 0) upsertPeople(changedPeople);
+  // Read now, before the await below: a rename saved during it must leave the cache stale, not be adopted as "ours".
+  const revAfterOwnWrite = getFacesPeopleRevision();
 
   // Sharp face crops for the Zoomed Faces view, cut from the photo that is already decoded here. Face ids are per photo and index,
   // so a re-detection reuses them: drop the old crop files first or a stale crop would be kept.
@@ -437,7 +441,7 @@ export async function detectFacesForPhoto(
     // Our own writes above bumped the revision, but the cache already
     // reflects them — adopt the new revision, unless something ELSE had
     // written since the cache was built (then stay stale and reload).
-    if (cache.rev === revBeforeOwnWrite) cache.rev = getFacesPeopleRevision();
+    if (cache.rev === revBeforeOwnWrite) cache.rev = revAfterOwnWrite;
   }
 
   working.faceScanCompleted = true;

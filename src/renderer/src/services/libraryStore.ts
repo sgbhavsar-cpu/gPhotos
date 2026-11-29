@@ -1,4 +1,5 @@
 import { Photo, Person, DetectedFace, PlaceAlbum, Album, AlbumChapter, CatalogMeta } from '../../../types';
+import { IGNORED_FACE_PERSON_ID, isIgnoredFace } from '../../../types';
 import { groupPhotosByPlace } from './placesService';
 import { logger } from './logger';
 import { trackBackendCall } from './responseTracker';
@@ -15,6 +16,7 @@ import {
   type SlimPhotoForMatching,
 } from './clustering';
 import { clusterFacesAsync, matchUnassignedFacesToCentroidAsync } from './clusterWorkerClient';
+import { snapshotPeopleAndFaces, rebaseClusterResult, mergeServerPeople } from './peopleMerge';
 
 export interface LibraryState {
   photos: Photo[];
@@ -252,6 +254,7 @@ export class LibraryManager {
   // null until the first load/save, which forces one full save.
   private savedPhotoSigs: Map<string, string> | null = null;
   private lastSavedPeopleSig: string | null = null;
+  private lastSavedPeopleIds: Set<string> = new Set();
   private isVerifyingInBackground = false;
   // Set when loading the persisted library failed (IPC rejected): the in-memory
   // state is then NOT the user's library, so saving it would overwrite the real
@@ -304,10 +307,14 @@ export class LibraryManager {
    */
   private async cluster(...args: Parameters<typeof clusterFaces>): Promise<ReturnType<typeof clusterFaces>> {
     const [faces, people, threshold, allowNewClusters] = args;
-    const result = await clusterFacesAsync(faces, people, threshold, allowNewClusters);
+    const before = snapshotPeopleAndFaces(this.state.faces, this.state.people);
+    const answer = await clusterFacesAsync(faces, people, threshold, allowNewClusters);
+    // The user may have renamed / reassigned while the worker ran: those edits win over its older answer.
+    const result = rebaseClusterResult(answer, before, this.state.faces, this.state.people);
     this.forceFullResign = true;
 
-    const byId = new Map(result.updatedFaces.map((f) => [f.id, f]));
+    // Faces edited meanwhile are left alone on their photos, which already hold the edit.
+    const byId = new Map(result.updatedFaces.filter((f) => !result.userFaceIds.has(f.id)).map((f) => [f.id, f]));
     for (const photo of this.state.photos) {
       if (!photo.faces || photo.faces.length === 0) continue;
       let changed = false;
@@ -334,6 +341,8 @@ export class LibraryManager {
   // link's results are already applied — same reasoning as saveChain above, for the same kind of
   // bug (a stale snapshot overwriting a newer one).
   private backgroundClusterChain: Promise<void> = Promise.resolve();
+  /** Faces this session made unknown because their new person was already in the photo. */
+  private keptUnknown = new Set<string>();
 
   /**
    * Re-clusters the whole library and (optionally) propagates the result to other dangling faces,
@@ -346,9 +355,19 @@ export class LibraryManager {
    */
   private queueBackgroundRecluster(propagateForPersonId?: string): void {
     const run = async () => {
+      // Faces just made unknown must not be handed a new "Person N" by this pass.
+      const held = this.state.faces.filter((f) => !f.personId && this.keptUnknown.has(f.id)).map((f) => f.id);
       const { people, updatedFaces } = await this.cluster(this.state.faces, this.state.people);
       this.state.people = people;
       this.state.faces = updatedFaces;
+      // (`keptUnknown` is re-checked: the user may have named one of them while the clustering ran.)
+      const clear = new Set(held.filter((id) => this.keptUnknown.has(id)));
+      if (clear.size > 0) {
+        for (const f of [...this.state.faces, ...this.state.photos.flatMap((p) => p.faces || [])]) {
+          if (clear.has(f.id)) { f.personId = undefined; f.isConfirmed = false; }
+        }
+        this.recountPeople();
+      }
       this.notify();
       if (propagateForPersonId) {
         await this.propagateLearnedFaces(propagateForPersonId);
@@ -522,7 +541,7 @@ export class LibraryManager {
 
     for (const face of allFaces) {
       if (face.personId) {
-        if (!peopleMap.has(face.personId)) {
+        if (!peopleMap.has(face.personId) && !isIgnoredFace(face)) {
           if (!missingPersonFaces.has(face.personId)) {
             missingPersonFaces.set(face.personId, []);
           }
@@ -559,8 +578,15 @@ export class LibraryManager {
       }
     }
 
+    // While only some photo pages are loaded, an assignment made here could not be saved with its photo (the page loaded
+    // later comes from the database, still unassigned): it left people with a photo count and no photos. Don't guess then —
+    // face detection in the main process is what groups faces.
+    const partlyLoaded = !!this.state.catalogMeta && this.state.photos.length < (this.state.catalogMeta.totalPhotos || 0);
+
     // 5. If people is STILL empty and all faces have no personId, run clusterFaces
-    if (peopleMap.size === 0 && allFaces.length > 0) {
+    if (partlyLoaded) {
+      // nothing to match
+    } else if (peopleMap.size === 0 && allFaces.length > 0) {
       const facesWithDesc = allFaces.filter((f) => f.descriptor && f.descriptor.length > 0);
       if (facesWithDesc.length > 0) {
         const { people, updatedFaces } = await this.cluster(allFaces, [], DEFAULT_MATCH_THRESHOLD, true);
@@ -1130,8 +1156,9 @@ export class LibraryManager {
 
       if (newPhotos.length > 0) {
         this.currentCatalogPage = pageIndex;
-        this.appendCatalogPage(newPhotos);
+        // Stamped as they came from the database, BEFORE a newer in-memory face replaces one: that difference gets saved.
         this.stampPersisted(newPhotos);
+        this.appendCatalogPage(newPhotos);
         this.notifyPageLoaded();
         return true;
       }
@@ -1146,6 +1173,7 @@ export class LibraryManager {
   }
 
   private photoKeyCache: { arr: Photo[]; keys: Set<string> } | null = null;
+  private faceIndexCache: { arr: DetectedFace[]; len: number; map: Map<string, DetectedFace> } | null = null;
 
   /**
    * Appends a catalog page without re-deduplicating the whole library (that was
@@ -1159,9 +1187,25 @@ export class LibraryManager {
     // at all — not stale, just never there — so naming an "Unknown Person" face failed on EVERY
     // attempt for such a photo, not just occasionally after a rescan (see reassignFaceToPerson's
     // staleIdFallback, which only helps once the face exists there to begin with).
-    for (const p of newPhotos) {
-      if (p.faces && p.faces.length > 0) this.state.faces.push(...p.faces);
+    // But each face only ONCE: startup has usually listed them all already. A second copy made re-grouping see two faces of
+    // the same person in one photo and hand the copy to somebody else (names and photos wandered between people). A face
+    // already listed wins over the page's copy, so photo.faces and state.faces stay the same object.
+    let cached = this.faceIndexCache;
+    if (!cached || cached.arr !== this.state.faces || cached.len !== this.state.faces.length) {
+      cached = { arr: this.state.faces, len: 0, map: new Map(this.state.faces.map((f) => [f.id, f])) };
     }
+    for (const p of newPhotos) {
+      if (!p.faces || p.faces.length === 0) continue;
+      p.faces = p.faces.map((f) => {
+        const known = cached!.map.get(f.id);
+        if (known) return known;
+        cached!.map.set(f.id, f);
+        this.state.faces.push(f);
+        return f;
+      });
+    }
+    cached.len = this.state.faces.length;
+    this.faceIndexCache = cached;
 
     const keyOf = (p: Photo) => (p.originalRemotePath || p.filePath || '').toLowerCase().replace(/\\/g, '/');
     const cache = this.photoKeyCache;
@@ -1281,6 +1325,7 @@ export class LibraryManager {
       // successful save. ponytail: signature ignores in-place face edits that
       // leave counts unchanged; upgrade to a dirty flag if that ever matters.
       const peopleSig = this.peopleSigOf(this.state.people);
+      const peopleIds = this.state.people.map((p) => p.id);
       // While the registry failed to load, state.people is not the real registry: never send it.
       const peopleChanged = !this.peopleLoadFailed && peopleSig !== this.lastSavedPeopleSig;
       if (this.peopleLoadFailed) {
@@ -1345,6 +1390,7 @@ export class LibraryManager {
             throw new Error('The people database rejected the save');
           }
           this.lastSavedPeopleSig = peopleSig;
+          this.lastSavedPeopleIds = new Set(peopleIds);
         }
       } else if (typeof localStorage !== 'undefined') {
         localStorage.setItem(
@@ -1366,7 +1412,7 @@ export class LibraryManager {
   }
 
   private peopleSigOf(people: Person[]): string {
-    return people.map((p) => `${p.id}:${p.name}:${p.faceCount}:${p.photoCount}:${p.coverFaceId}`).join('|');
+    return people.map((p) => `${p.id}:${p.name}:${p.faceCount}:${p.photoCount}:${p.coverFaceId}:${p.isHidden ? 1 : 0}`).join('|');
   }
 
   /** Cached entry for this Photo object; `verify` re-derives the signature from its content instead of trusting the guard. */
@@ -1704,7 +1750,7 @@ export class LibraryManager {
   public updatePersonName(
     personId: string,
     newName: string
-  ): { success: boolean; merged?: boolean; error?: string; targetPersonName?: string; conflictPhoto?: Photo } {
+  ): { success: boolean; merged?: boolean; error?: string; targetPersonName?: string } {
     const cleanName = newName.trim();
     if (!cleanName) {
       return { success: false, error: 'Person name cannot be empty' };
@@ -1725,25 +1771,24 @@ export class LibraryManager {
     );
 
     if (existingPerson) {
-      // Check if they can be merged without single-photo conflict
-      const canMerge = this.canMergePeople(existingPerson.id, personId);
-      if (canMerge.canMerge) {
-        this.mergePeople(existingPerson.id, personId, cleanName);
-        return { success: true, merged: true, targetPersonName: existingPerson.name };
-      } else {
-        return {
-          success: false,
-          error: `Cannot rename to "${cleanName}": A person named "${cleanName}" already exists, and both people appear together in photo "${canMerge.conflictPhotoName}". One photo cannot have two faces of the same person.`,
-          conflictPhoto: canMerge.conflictPhoto,
-        };
-      }
+      void this.mergePeople(existingPerson.id, personId, cleanName);
+      return { success: true, merged: true, targetPersonName: existingPerson.name };
     }
 
+    logger.info('PeopleNames', `user renamed "${person.name}" -> "${cleanName}" [${person.id}]`);
     person.name = cleanName;
     this.globalPeopleRegistry.set(person.id, { ...person });
     this.state.people = [...this.state.people];
     this.notify(true);
     return { success: true };
+  }
+
+  /** Marks a person as not important (or brings them back). Their faces and photos are untouched. */
+  public setPersonHidden(personId: string, hidden: boolean) {
+    this.state.people = this.state.people.map((p) => (p.id === personId ? { ...p, isHidden: hidden } : p));
+    const person = this.state.people.find((p) => p.id === personId);
+    if (person) this.globalPeopleRegistry.set(personId, person);
+    this.notify(true);
   }
 
   public canMergePeople(
@@ -1760,7 +1805,7 @@ export class LibraryManager {
     return { canMerge: true };
   }
 
-  /** Photos in which both people appear (what blocks a merge). */
+  /** Photos in which both people appear (a merge makes the source's face there unknown). */
   public getMergeConflictPhotos(personId1: string, personId2: string): Photo[] {
     return this.state.photos.filter((p) => p.faces?.some((f) => f.personId === personId1) && p.faces?.some((f) => f.personId === personId2));
   }
@@ -1897,17 +1942,23 @@ export class LibraryManager {
   public async mergePeople(targetPersonId: string, sourcePersonId: string, preferredName?: string): Promise<boolean> {
     if (targetPersonId === sourcePersonId) return false;
 
-    const check = this.canMergePeople(targetPersonId, sourcePersonId);
-    if (!check.canMerge) {
-      return false;
-    }
-
     const targetPerson = this.state.people.find((p) => p.id === targetPersonId);
     if (!targetPerson) return false;
+
+    const sourceName = this.state.people.find((p) => p.id === sourcePersonId)?.name;
+    logger.info('PeopleNames', `user merged "${sourceName}" [${sourcePersonId}] into "${targetPerson.name}" [${targetPersonId}], keeping "${preferredName?.trim() || targetPerson.name}"`);
 
     if (preferredName && preferredName.trim()) {
       targetPerson.name = preferredName.trim();
     }
+    // Merging with somebody who is shown keeps the result shown.
+    if (targetPerson.isHidden && !this.state.people.find((p) => p.id === sourcePersonId)?.isHidden) targetPerson.isHidden = false;
+
+    // One photo cannot hold the same person twice: where both appear, the target's face stays and the source's becomes unknown.
+    for (const photo of this.getMergeConflictPhotos(targetPersonId, sourcePersonId)) {
+      for (const f of photo.faces || []) if (f.personId === sourcePersonId) this.keptUnknown.add(f.id);
+    }
+    this.markPersonUnknownWhereBothAppear(sourcePersonId, targetPersonId);
 
     // Update all faces belonging to sourcePersonId to targetPersonId
     for (const face of this.state.faces) {
@@ -1977,8 +2028,10 @@ export class LibraryManager {
     // Person" a moment ago can have its id go stale while the UI showing it hasn't refreshed yet.
     // When the id lookup below misses, re-resolve by the same photo + screen position instead of
     // just failing, so a rescan that happened to run in the background doesn't block naming someone.
-    staleIdFallback?: { photoId: string; box: { x: number; y: number; width: number; height: number } }
-  ): Promise<{ success: boolean; error?: string }> {
+    staleIdFallback?: { photoId: string; box: { x: number; y: number; width: number; height: number } },
+    /** Part of reassignFacesToPerson: it notifies and re-clusters once, after the last face. */
+    batch = false
+  ): Promise<{ success: boolean; error?: string; madeUnknown?: boolean }> {
     let face = this.state.faces.find((f) => f.id === faceId);
     if (!face && staleIdFallback) {
       let bestOverlap = 0;
@@ -2020,10 +2073,24 @@ export class LibraryManager {
         (f) => f.id !== faceId && f.personId === targetPerson!.id
       );
       if (alreadyInPhoto) {
-        return {
-          success: false,
-          error: `Cannot reassign: "${targetPerson.name}" is already identified in this photo. One photo cannot contain two faces of the same person.`,
-        };
+        // The person's existing face in this photo stays; this one is no longer who it was, so it becomes unknown.
+        const movedId = face.id;
+        face.personId = undefined;
+        face.isConfirmed = false;
+        const copy = photo.faces?.find((f) => f.id === movedId);
+        if (copy) { copy.personId = undefined; copy.isConfirmed = false; }
+        if (previousPersonId && previousPersonId !== targetPerson.id) {
+          this.editRejections(movedId, (l) => (l.includes(previousPersonId) ? l : [...l, previousPersonId]));
+        }
+        this.touch(photo);
+        this.keptUnknown.add(movedId);
+        this.recomputeFacesLockedForPhoto(face.photoId);
+        if (!batch) {
+          this.state.photos = this.state.photos.slice();
+          this.recountPeople();
+          this.notify();
+        }
+        return { success: true, madeUnknown: true };
       }
 
       face.personId = targetPerson.id;
@@ -2065,7 +2132,9 @@ export class LibraryManager {
     // The assignment itself is already fully applied above (face.personId/isConfirmed, photo.faces,
     // the new person if one was created) — notify right away so the caller (e.g. ReassignFaceModal)
     // can close immediately instead of waiting on the library-wide work below.
+    this.keptUnknown.delete(face.id);
     this.recomputeFacesLockedForPhoto(face.photoId);
+    if (batch) return { success: true };
     this.notify();
 
     // Re-clustering (do other dangling faces/people need reshuffling given this new ground truth?)
@@ -2074,6 +2143,71 @@ export class LibraryManager {
     this.queueBackgroundRecluster(targetPerson.id);
 
     return { success: true };
+  }
+
+  /**
+   * Moves several faces to one person (an id, or a name — a new person is created once if nobody has it). Where that person
+   * is already in the photo the moved face becomes unknown instead (counted in `unknown`).
+   */
+  public async reassignFacesToPerson(faceIds: string[], targetPersonIdOrName: string): Promise<{ moved: number; unknown: number; failed: number; error?: string }> {
+    let moved = 0;
+    let unknown = 0;
+    let error: string | undefined;
+    for (const id of faceIds) {
+      const result = await this.reassignFaceToPerson(id, targetPersonIdOrName, undefined, true);
+      if (!result.success) error ??= result.error;
+      else if (result.madeUnknown) unknown++;
+      else moved++;
+    }
+    if (moved + unknown > 0) {
+      const target = targetPersonIdOrName.trim().toLowerCase();
+      const person = this.state.people.find((p) => p.id.toLowerCase() === target || p.name.toLowerCase() === target);
+      // New arrays so memoised views (the person's photo list) drop the moved photos straight away.
+      this.state.photos = this.state.photos.slice();
+      this.state.people = this.state.people.slice();
+      this.recountPeople();
+      this.notify();
+      this.queueBackgroundRecluster(person?.id);
+    }
+    return { moved, unknown, failed: faceIds.length - moved - unknown, error };
+  }
+
+  /**
+   * "Ignore": strangers in the background or a crowd. They stop being shown and are never matched or grouped again; a person
+   * left without faces (an automatic "Person N") disappears. Undo per photo with restoreIgnoredFaces.
+   */
+  public ignoreFaces(faceIds: string[]): number {
+    return this.setFaceOwner(new Set(faceIds), IGNORED_FACE_PERSON_ID, true);
+  }
+
+  /** Brings a photo's ignored faces back as unknown faces. */
+  public restoreIgnoredFaces(photoId: string): number {
+    const ids = new Set((this.state.photos.find((p) => p.id === photoId)?.faces || []).filter(isIgnoredFace).map((f) => f.id));
+    ids.forEach((id) => this.keptUnknown.add(id));
+    return this.setFaceOwner(ids, undefined, false);
+  }
+
+  private setFaceOwner(ids: Set<string>, personId: string | undefined, isConfirmed: boolean): number {
+    const changed = new Set<string>();
+    const touchedPhotos = new Set<string>();
+    for (const f of this.state.faces) {
+      if (ids.has(f.id)) { f.personId = personId; f.isConfirmed = isConfirmed; changed.add(f.id); touchedPhotos.add(f.photoId); }
+    }
+    // New photo objects, so memoised views refresh at once.
+    this.state.photos = this.state.photos.map((p) => {
+      if (!p.faces?.some((f) => ids.has(f.id))) return p;
+      touchedPhotos.add(p.id);
+      for (const f of p.faces) {
+        if (ids.has(f.id)) { f.personId = personId; f.isConfirmed = isConfirmed; changed.add(f.id); }
+      }
+      return { ...p, faces: [...p.faces] };
+    });
+    if (changed.size === 0) return 0;
+    touchedPhotos.forEach((id) => this.recomputeFacesLockedForPhoto(id));
+    this.state.people = this.state.people.slice();
+    this.recountPeople();
+    this.notify(true);
+    return changed.size;
   }
 
   /**
@@ -2402,6 +2536,7 @@ export class LibraryManager {
     const peopleById = new Map(this.state.people.map((p) => [p.id, p]));
     const isUnnamed = (face: DetectedFace): boolean => {
       if (!face.personId) return true;
+      if (isIgnoredFace(face)) return false; // deleting it would let a re-scan bring it back
       const person = peopleById.get(face.personId);
       if (!person) return true;
       return /^Person(\s+\d+)?$/i.test(person.name);
@@ -2581,8 +2716,13 @@ export class LibraryManager {
     // upsertPeople) — advance the save baseline unless the renderer had its
     // own unsaved people edit (e.g. a rename), which must still go out.
     const peopleWereClean = this.lastSavedPeopleSig !== null && this.lastSavedPeopleSig === this.peopleSigOf(this.state.people);
-    this.state.people = people;
-    if (peopleWereClean) this.lastSavedPeopleSig = this.peopleSigOf(people);
+    if (peopleWereClean) {
+      this.state.people = people;
+      this.lastSavedPeopleSig = this.peopleSigOf(people);
+      this.lastSavedPeopleIds = new Set(people.map((p) => p.id));
+    } else {
+      this.state.people = mergeServerPeople(people, this.state.people, this.lastSavedPeopleIds);
+    }
 
     let matchedInStatePhotos = 0;
     for (const entry of perPhotoFaces) {

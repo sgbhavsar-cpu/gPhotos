@@ -39,7 +39,10 @@ function mergePeopleFromRemote(incoming: any[]): void {
     .filter((p) => p && typeof p.id === 'string')
     .map((p) => {
       const old = existing.get(p.id);
-      return old && isPlaceholderName(p.name) && !isPlaceholderName(old.name) ? { ...p, name: old.name } : p;
+      if (!old) return p;
+      // A client that does not send isHidden at all must not un-hide anybody.
+      const kept = { ...p, isHidden: p.isHidden ?? old.isHidden };
+      return isPlaceholderName(p.name) && !isPlaceholderName(old.name) ? { ...kept, name: old.name } : kept;
     });
   upsertPeople(merged as any);
 }

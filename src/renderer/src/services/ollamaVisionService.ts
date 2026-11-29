@@ -327,7 +327,25 @@ export async function classifyImagesBatchLocal(
   // small one did, and a batch that legitimately needs the extra time must not be cut off
   // mid-generation only to look like a model/parsing failure.
   const timeoutMs = Math.max(120000, items.length * 12000);
-  const answer = await ollamaCall('/api/chat', { model: visionModel, messages, stream: false, options: { temperature: 0, num_ctx: effectiveContext } }, timeoutMs);
+  // `format` makes Ollama constrain generation to this JSON schema. Without it a small model now and then writes broken JSON
+  // (e.g. an unescaped quote in a caption), and at temperature 0 the same photo then fails on every retry.
+  const format = {
+    type: 'array',
+    minItems: items.length,
+    maxItems: items.length,
+    items: {
+      type: 'object',
+      properties: {
+        image: { type: 'integer' },
+        match: { type: 'boolean' },
+        confidence: { type: 'number' },
+        caption: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+      },
+      required: ['image', 'match', 'confidence', 'caption', 'tags'],
+    },
+  };
+  const answer = await ollamaCall('/api/chat', { model: visionModel, messages, stream: false, format, options: { temperature: 0, num_ctx: effectiveContext } }, timeoutMs);
   if (!answer.ok) throw new Error(`Ollama error (${answer.status}): ${answer.error || 'no details'}`);
 
   const raw = answer.data?.message?.content;

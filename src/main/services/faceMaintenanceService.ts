@@ -3,6 +3,7 @@
 //    its photos unscanned, so the normal scan detects them again;
 //  - secondPass: match still-unknown faces to the people the user has confirmed, using only confirmed faces as the reference.
 import type { DatabaseSync } from 'node:sqlite';
+import { IGNORED_FACE_PERSON_ID } from '../../types';
 import { bumpFacesPeopleRevision, runInTransaction } from './db';
 import { computeQualityWeightedCentroid, cosineDistance, euclideanDistance } from './faceClustering';
 import type { DetectedFace } from '../../types';
@@ -79,6 +80,7 @@ export async function secondPass(
       .prepare('SELECT id, photo_id, person_id, descriptor_json, confidence, is_confirmed, is_manual, box_width, box_height FROM faces WHERE person_id IS NOT NULL AND (is_confirmed = 1 OR is_manual = 1) AND descriptor_json IS NOT NULL')
       .all() as any[];
     for (const r of rows) {
+      if (r.person_id === IGNORED_FACE_PERSON_ID) continue; // ignored strangers are nobody's reference
       if (opts?.knownPeopleIds && !opts.knownPeopleIds.has(r.person_id)) continue;
       let descriptor: number[];
       try { descriptor = JSON.parse(r.descriptor_json); } catch { continue; }

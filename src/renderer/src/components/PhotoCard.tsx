@@ -1,11 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Heart, MapPin, Users, Check, EyeOff, Image as ImageIcon, ImageOff, RotateCw, Play, Maximize2 } from 'lucide-react';
-import { Photo } from '../../../types';
+import { Photo, isIgnoredFace } from '../../../types';
 import { getLocalPhotoUrl, libraryStore } from '../services/libraryStore';
 import { useBatchThumbnail, useSpriteCoordinate, getSpriteUrl, batchThumbnailStore } from '../services/asyncImageLoader';
 import { afterPhotoRotated } from '../services/photoRotation';
 import { authFetch } from '../services/webAuthClient';
 import { notifyError } from '../services/notifications';
+import { AspectRatioBadge } from './AspectRatioBadge';
 
 interface PhotoCardProps {
   photo: Photo;
@@ -51,6 +52,8 @@ const PhotoCardComponent: React.FC<PhotoCardProps> = ({
   const heldRef = useRef(false);
   const cancelHold = () => { if (holdTimerRef.current) clearTimeout(holdTimerRef.current); holdTimerRef.current = null; holdStartRef.current = null; };
   const [imgElementLoaded, setImgElementLoaded] = useState(false);
+  // Shape of the loaded thumbnail, for photos whose library entry has no dimensions (thumbnails keep proportions).
+  const [thumbSize, setThumbSize] = useState<{ width: number; height: number } | null>(null);
   // The gphoto:// <img> can 404/decode-fail even though a src exists (e.g. a video with no cached frame).
   const [imgFailed, setImgFailed] = useState(false);
 
@@ -93,6 +96,8 @@ const PhotoCardComponent: React.FC<PhotoCardProps> = ({
       }
     };
   }, []);
+
+  const shownFaceCount = (photo.faces || []).filter((f) => !isIgnoredFace(f)).length;
 
   const heightMap: Record<string, string> = {
     very_small: '80px',
@@ -386,7 +391,10 @@ const PhotoCardComponent: React.FC<PhotoCardProps> = ({
           }
           alt={photo.fileName}
           decoding="async"
-          onLoad={() => setImgElementLoaded(true)}
+          onLoad={(e) => {
+            setImgElementLoaded(true);
+            setThumbSize({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight });
+          }}
           onError={() => setImgFailed(true)}
           style={{
             width: '100%',
@@ -609,7 +617,7 @@ const PhotoCardComponent: React.FC<PhotoCardProps> = ({
                 {photo.location.city || 'GPS'}
               </span>
             )}
-            {photo.faces && photo.faces.length > 0 ? (
+            {shownFaceCount > 0 ? (
               <span style={{
                 display: 'inline-flex',
                 alignItems: 'center',
@@ -623,7 +631,7 @@ const PhotoCardComponent: React.FC<PhotoCardProps> = ({
                 fontWeight: 600,
               }}>
                 <Users size={11} />
-                {photo.faces.length}
+                {shownFaceCount}
               </span>
             ) : photo.faceScanCompleted ? (
               <span style={{
@@ -718,6 +726,15 @@ const PhotoCardComponent: React.FC<PhotoCardProps> = ({
           }}>
             {photo.fileName}
           </div>
+          {/* Shape badge, above the bottom-corner buttons' row so it never sits under them */}
+          {isHovered && size !== 'very_small' && (
+            <div style={{ position: 'absolute', bottom: '48px', left: '10px' }}>
+              <AspectRatioBadge
+                width={photo.width || thumbSize?.width || 0}
+                height={photo.height || thumbSize?.height || 0}
+              />
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -727,6 +744,8 @@ const PhotoCardComponent: React.FC<PhotoCardProps> = ({
 export const PhotoCard = React.memo(PhotoCardComponent, (prev, next) => {
   return (
     prev.photo.id === next.photo.id &&
+    prev.photo.width === next.photo.width &&
+    prev.photo.height === next.photo.height &&
     prev.photo.rotation === next.photo.rotation &&
     prev.photo.isHeicRotated === next.photo.isHeicRotated &&
     prev.photo.heicRotation === next.photo.heicRotation &&

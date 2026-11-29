@@ -46,11 +46,20 @@ export interface DetectedFace {
   dominantExpression?: string;
 }
 
+/**
+ * A face the user chose to ignore (a stranger in the background) carries this as its personId, confirmed. No person has this
+ * id, so it belongs to nobody, is never matched or grouped again, and survives re-detection like any confirmed face.
+ */
+export const IGNORED_FACE_PERSON_ID = '__ignored__';
+export const isIgnoredFace = (face: { personId?: string }): boolean => face.personId === IGNORED_FACE_PERSON_ID;
+
 export interface Person {
   id: string;
   name: string;
   coverFaceId?: string;
   coverPhotoId?: string;
+  /** Marked "not important" by the user: left out of the People list unless hidden people are being shown. */
+  isHidden?: boolean;
   faceCount: number;
   photoCount: number;
   createdAt: string;

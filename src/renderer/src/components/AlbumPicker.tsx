@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Check, Plus, Search, BookImage } from 'lucide-react';
 import { Album, Photo } from '../../../types';
 import { getLocalPhotoUrl } from '../services/libraryStore';
+import { useListKeys, scrollIntoViewRef } from './listKeys';
 
 /**
  * Orders albums for a typed query: exact title first, then titles that START with the text, then
@@ -56,7 +57,7 @@ export const AlbumPicker: React.FC<AlbumPickerProps> = ({
   onPick,
   onCreateNew,
   selectedId = null,
-  placeholder = 'Type an album name to search…',
+  placeholder = 'Type to search, or use ↑ ↓ and Enter…',
   autoFocus = true,
   maxCards = 150,
   listMaxHeight,
@@ -77,20 +78,27 @@ export const AlbumPicker: React.FC<AlbumPickerProps> = ({
   const hasExactTitle = trimmed !== '' && albums.some((a) => a.title.toLowerCase() === trimmed.toLowerCase());
   const offerCreate = trimmed !== '' && !hasExactTitle;
 
+  // Rows the arrows walk through: "Create new album" first (when offered), then the cards shown.
+  const createRows = offerCreate ? 1 : 0;
+  const shown = ranked.slice(0, maxCards);
+  const keys = useListKeys(createRows + shown.length, first ? createRows : offerCreate ? 0 : -1, query);
+  const highlighted: Album | undefined = keys.active >= createRows ? shown[keys.active - createRows] : undefined;
+  const createHighlighted = offerCreate && keys.active === 0;
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     e.stopPropagation(); // keep the gallery's own keyboard shortcuts from seeing typing
+    if (keys.onArrow(e)) return;
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
     e.preventDefault();
-    if (!trimmed) return;
-    if (first) onPick(first);
-    else onCreateNew(trimmed);
+    if (highlighted) onPick(highlighted);
+    else if (createHighlighted) onCreateNew(trimmed);
   };
 
-  const hint = !trimmed
-    ? null
-    : first
-      ? `Press Enter to choose "${first.title}"`
-      : `No match — press Enter to create a new album named "${trimmed}"`;
+  const hint = highlighted
+    ? `Press Enter to choose "${highlighted.title}"`
+    : createHighlighted
+      ? `${first ? 'Press' : 'No match — press'} Enter to create a new album named "${trimmed}"`
+      : null;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '10px', minHeight: 0, flex: listMaxHeight ? undefined : 1 }}>
@@ -110,7 +118,7 @@ export const AlbumPicker: React.FC<AlbumPickerProps> = ({
       </div>
 
       {hint && (
-        <div data-testid="album-picker-hint" style={{ fontSize: '0.8rem', color: first ? 'var(--accent-emerald)' : 'var(--text-muted)', padding: '0 2px', fontWeight: first ? 600 : 400 }}>
+        <div data-testid="album-picker-hint" style={{ fontSize: '0.8rem', color: highlighted ? 'var(--accent-emerald)' : 'var(--text-muted)', padding: '0 2px', fontWeight: highlighted ? 600 : 400 }}>
           {hint}
         </div>
       )}
@@ -133,6 +141,8 @@ export const AlbumPicker: React.FC<AlbumPickerProps> = ({
             role="button"
             tabIndex={0}
             data-testid="album-picker-create"
+            data-highlighted={createHighlighted ? 'true' : undefined}
+            ref={createHighlighted ? scrollIntoViewRef : undefined}
             onClick={() => onCreateNew(trimmed)}
             onKeyDown={(e) => {
               if (e.key === 'Enter') { e.stopPropagation(); onCreateNew(trimmed); }
@@ -140,7 +150,7 @@ export const AlbumPicker: React.FC<AlbumPickerProps> = ({
             title={`Create a new album named ${trimmed}`}
             style={{
               display: 'flex', alignItems: 'center', gap: '12px', padding: '10px 12px', borderRadius: 'var(--radius-md)',
-              border: '1px dashed var(--accent-primary)', backgroundColor: 'rgba(59, 130, 246, 0.06)', cursor: 'pointer',
+              border: createHighlighted ? '2px solid var(--accent-primary)' : '1px dashed var(--accent-primary)', backgroundColor: createHighlighted ? 'rgba(59, 130, 246, 0.18)' : 'rgba(59, 130, 246, 0.06)', cursor: 'pointer',
               color: 'var(--accent-primary)', fontWeight: 700, fontSize: '0.88rem', gridColumn: '1 / -1',
             }}
           >
@@ -160,7 +170,8 @@ export const AlbumPicker: React.FC<AlbumPickerProps> = ({
             const isSelected = selectedId === a.id;
             const isFirstMatch = first?.id === a.id;
             const cover = coverOf(a);
-            const emphasised = isSelected || isFirstMatch;
+            const isHighlighted = highlighted?.id === a.id;
+            const emphasised = isSelected || isHighlighted;
 
             return (
               <div
@@ -169,6 +180,8 @@ export const AlbumPicker: React.FC<AlbumPickerProps> = ({
                 tabIndex={0}
                 title={`Choose ${a.title}`}
                 data-testid="album-picker-card"
+                data-highlighted={isHighlighted ? 'true' : undefined}
+                ref={isHighlighted ? scrollIntoViewRef : undefined}
                 data-first-match={isFirstMatch ? 'true' : undefined}
                 onClick={() => onPick(a)}
                 onKeyDown={(e) => {

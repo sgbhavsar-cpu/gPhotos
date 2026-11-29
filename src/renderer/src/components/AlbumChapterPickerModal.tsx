@@ -21,7 +21,8 @@ export const AlbumChapterPickerModal: React.FC<{
   fixedAlbum?: Album;
 }> = ({ title, allPhotos, excludeAlbumId, onConfirm, onClose, fixedAlbum }) => {
   const [pending, setPending] = useState<Album | null>(fixedAlbum ?? null);
-  useEscapeLayer(true, onClose);
+  // Escape on the chapter step goes back to the albums; on the album step it closes the dialog.
+  useEscapeLayer(true, () => (pending && !fixedAlbum ? setPending(null) : onClose()));
   return (
     <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(5, 8, 15, 0.88)', backdropFilter: 'blur(10px)', zIndex: 3500, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '24px' }}
       onClick={onClose}>

@@ -14,6 +14,8 @@ import {
   UserCheck,
   Trash2,
   Eye,
+  EyeOff,
+  Ban,
   Crop,
   Image as ImageIcon,
   RotateCcw,
@@ -112,6 +114,8 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   // same as before this existed), and which card is currently hovered (drives the corner overlay).
   const [faceViewModes, setFaceViewModes] = useState<Record<string, 'zoomedThumb' | 'fullThumb' | 'zoomedOriginal' | 'fullOriginal'>>({});
   const [hoveredFaceCardId, setHoveredFaceCardId] = useState<string | null>(null);
+  /** What every Zoomed Faces card shows unless it was changed on its own (kept for this session only: originals are slow). */
+  const [allFacesViewMode, setAllFacesViewMode] = useState<'zoomedThumb' | 'fullThumb' | 'zoomedOriginal' | 'fullOriginal'>('zoomedThumb');
 
   useEffect(() => {
     if (initialSelectedPersonId) {
@@ -165,6 +169,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const [zoomLevel, setZoomLevel] = useState<GalleryZoomLevel>('medium');
   const [peopleSearchQuery, setPeopleSearchQuery] = useState('');
   const [showAllPeople, setShowAllPeople] = useState(false);
+  const [showHiddenPeople, setShowHiddenPeople] = useState(false);
   const isMobile = useIsMobile();
   // Collapsible "more options" panels so the persistent toolbar never grows
   // past one compact row on mobile — mirrors the pattern established in
@@ -178,6 +183,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
     face: DetectedFace;
     photo: Photo;
     currentPersonName?: string;
+    faceIds?: string[];
   } | null>(null);
 
   const [mergeModalPair, setMergeModalPair] = useState<{
@@ -231,10 +237,12 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   const deferredSearchQuery = useDeferredValue(peopleSearchQuery);
   const filteredPeople = useMemo(() => {
     const sorted = [...people].sort((a, b) => b.photoCount - a.photoCount);
-    const byCount = showAllPeople ? sorted : sorted.filter((p) => p.photoCount > 2);
+    // Hidden people appear only on request, and then whatever their photo count, so they can be brought back.
+    const byCount = sorted.filter((p) => (p.isHidden ? showHiddenPeople : showAllPeople || p.photoCount > 2));
     const q = deferredSearchQuery.trim().toLowerCase();
     return q ? byCount.filter((p) => p.name.toLowerCase().includes(q)) : byCount;
-  }, [people, showAllPeople, deferredSearchQuery]);
+  }, [people, showAllPeople, showHiddenPeople, deferredSearchQuery]);
+  const hiddenCount = useMemo(() => people.filter((p) => p.isHidden).length, [people]);
 
   const handleStartRename = (person: Person, e?: React.MouseEvent) => {
     if (e) {
@@ -372,13 +380,20 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
   };
 
   // Same per-face actions as "mark all", limited to the photos picked in the Photos grid.
-  const handleSelectedFaces = async (action: 'confirm' | 'remove') => {
+  const handleSelectedFaces = async (action: 'confirm' | 'remove' | 'ignore') => {
     if (!selectedPerson) return;
     const items = (viewMode === 'faces' ? visibleFaceItems : personPhotoItems).filter(({ photo }) => selectedPhotoIds.has(photo.id));
     if (items.length === 0) return;
     const n = items.length;
     const label = `${n} photo${n === 1 ? '' : 's'}`;
-    if (action === 'remove') {
+    if (action === 'ignore') {
+      if (!window.confirm(`Ignore the face in ${label}? Ignored faces are hidden and never used for recognition again. You can restore them from each photo.`)) return;
+      const ids = items.map(({ face }) => face.id);
+      setRemovedFaceIds((prev) => new Set([...prev, ...ids]));
+      setSelectedPhotoIds(new Set());
+      libraryStore.ignoreFaces(ids);
+      setLearningNotification(`✕ Ignored the face in ${label}.`);
+    } else if (action === 'remove') {
       if (!window.confirm(`Remove ${label} from ${selectedPerson.name}'s album?`)) return;
       const ids = items.map(({ face }) => face.id);
       setRemovedFaceIds((prev) => new Set([...prev, ...ids]));
@@ -391,6 +406,21 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       setLearningNotification(`✓ Confirmed ${label} of ${selectedPerson.name}.`);
     }
     setTimeout(() => setLearningNotification((curr) => (curr?.startsWith('✓') || curr?.startsWith('✕') ? null : curr)), 4000);
+  };
+
+  const handleReassignSelected = () => {
+    if (!selectedPerson) return;
+    const items = (viewMode === 'faces' ? visibleFaceItems : personPhotoItems).filter(({ photo }) => selectedPhotoIds.has(photo.id));
+    if (items.length === 0) return;
+    setReassignTarget({ ...items[0], currentPersonName: selectedPerson.name, faceIds: items.map(({ face }) => face.id) });
+  };
+
+  const handleIgnoreFace = (faceId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setRemovedFaceIds((prev) => new Set([...prev, faceId]));
+    libraryStore.ignoreFaces([faceId]);
+    setLearningNotification('✕ Face ignored. You can restore it from the photo.');
+    setTimeout(() => setLearningNotification((curr) => (curr?.startsWith('✕') ? null : curr)), 3500);
   };
 
   const handleDeleteDetection = (faceId: string, e?: React.MouseEvent) => {
@@ -876,6 +906,8 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
             <strong style={{ flex: 1 }}>{selectedPhotoIds.size} selected</strong>
             <button className="btn btn-ghost" onClick={() => handleSelectedFaces('confirm')} style={{ color: '#10b981' }}><UserCheck size={16} /> Correct</button>
             <button className="btn btn-ghost" onClick={() => handleSelectedFaces('remove')} style={{ color: '#ef4444' }}><UserX size={16} /> Not this person</button>
+            <button className="btn btn-ghost" data-testid="photo-ignore-selected" onClick={() => handleSelectedFaces('ignore')} title="Hide these faces and never use them for recognition"><Ban size={16} /> Ignore</button>
+            <button className="btn btn-ghost" data-testid="photo-reassign-selected" onClick={handleReassignSelected}><Users size={16} /> Reassign</button>
             <PhotoSelectionActions
               selected={personPhotos.filter((p) => selectedPhotoIds.has(p.id))}
               allPhotos={photos}
@@ -918,11 +950,35 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                   <strong data-testid="face-selected-count" style={{ flex: 1, minWidth: '90px' }}>{selectedPhotoIds.size} selected</strong>
                   <button className="btn btn-ghost" data-testid="face-confirm-selected" onClick={() => handleSelectedFaces('confirm')} style={{ color: '#10b981' }}><UserCheck size={16} /> Correct</button>
                   <button className="btn btn-ghost" data-testid="face-reject-selected" onClick={() => handleSelectedFaces('remove')} style={{ color: '#ef4444' }}><UserX size={16} /> Not this person</button>
+                  <button className="btn btn-ghost" data-testid="face-ignore-selected" onClick={() => handleSelectedFaces('ignore')} title="Hide these faces and never use them for recognition"><Ban size={16} /> Ignore</button>
+                  <button className="btn btn-ghost" data-testid="face-reassign-selected" onClick={handleReassignSelected}><Users size={16} /> Reassign</button>
                   <button className="btn btn-ghost" onClick={() => setSelectedPhotoIds(new Set())}>Clear</button>
                 </>
               ) : (
                 <span style={{ color: 'var(--text-muted)', fontSize: '0.78rem' }}>Tick the boxes, or press and drag across faces to select several (Shift+click for a range), then confirm or reject them together.</span>
               )}
+              {/* The same four choices as on a card's hover icons, applied to every card at once. */}
+              <div role="group" aria-label="What all cards show" style={{ display: 'flex', gap: '4px', marginLeft: 'auto' }}>
+                {([
+                  ['fullThumb', ImageIcon, 'Full thumbnail'],
+                  ['zoomedThumb', Crop, 'Zoomed thumbnail (default)'],
+                  ['fullOriginal', Maximize2, 'Full original photo (slower)'],
+                  ['zoomedOriginal', ZoomIn, 'Zoomed original photo (slower)'],
+                ] as const).map(([value, Icon, label]) => (
+                  <button
+                    key={value}
+                    className={`btn btn-icon ${allFacesViewMode === value ? 'btn-primary' : 'btn-ghost'}`}
+                    data-testid={`face-view-all-${value}`}
+                    style={{ width: '30px', height: '30px', padding: 0 }}
+                    title={`${label} on all photos`}
+                    aria-label={`${label} on all photos`}
+                    aria-pressed={allFacesViewMode === value}
+                    onClick={() => { setAllFacesViewMode(value); setFaceViewModes({}); }}
+                  >
+                    <Icon size={15} />
+                  </button>
+                ))}
+              </div>
             </div>
           <div ref={facesScrollRef} onMouseDown={facesMarquee.onMouseDown} data-testid="faces-scroll-area" style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: '24px' }}>
             <div
@@ -959,7 +1015,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                 >
                   {/* Zoomed Face Container */}
                   {(() => {
-                    const mode = faceViewModes[face.id] || 'zoomedThumb';
+                    const mode = faceViewModes[face.id] || allFacesViewMode;
                     const showOriginal = mode === 'fullOriginal' || mode === 'zoomedOriginal';
                     const showBox = mode === 'zoomedThumb' || mode === 'zoomedOriginal' ? face.box : undefined;
                     const isHovered = hoveredFaceCardId === face.id;
@@ -1198,6 +1254,18 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                       >
                         <X size={24} strokeWidth={3} />
                       </button>
+
+                      {/* IGNORE Button */}
+                      <button
+                        className="btn btn-secondary"
+                        data-testid="face-ignore"
+                        style={{ width: '44px', height: '44px', borderRadius: 'var(--radius-md)', padding: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--text-muted)' }}
+                        onClick={(e) => handleIgnoreFace(face.id, e)}
+                        title="Ignore this face: hide it and never use it for recognition"
+                        aria-label="Ignore this face"
+                      >
+                        <Ban size={20} />
+                      </button>
                     </div>
                   </div>
                 </div>
@@ -1215,6 +1283,8 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
             photo={reassignTarget.photo}
             currentPersonName={reassignTarget.currentPersonName}
             people={people}
+            faceIds={reassignTarget.faceIds}
+            onSuccess={() => { if (reassignTarget.faceIds) setSelectedPhotoIds(new Set()); }}
             onClose={() => setReassignTarget(null)}
           />
         )}
@@ -1240,12 +1310,8 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
             personB={mergeModalPair.personB}
             allPeople={people}
             photos={photos}
-            onOpenConflictPhoto={(conflictPhoto) => {
-              setMergeModalPair(null);
-              onSelectPhoto(conflictPhoto);
-            }}
             onClose={() => setMergeModalPair(null)}
-            onSuccess={() => setMergeModalPair(null)}
+            onSuccess={(keptId) => { setMergeModalPair(null); setSelectedPersonId(keptId); }}
           />
         )}
       </div>
@@ -1304,6 +1370,18 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
       <span>{showAllPeople ? 'Show Fewer' : 'Show All'}</span>
     </button>
   );
+
+  const showHiddenToggle = hiddenCount > 0 ? (
+    <button
+      className={`btn ${showHiddenPeople ? 'btn-primary' : 'btn-secondary'}`}
+      onClick={() => setShowHiddenPeople((v) => !v)}
+      style={{ fontSize: '0.8rem' }}
+      title={showHiddenPeople ? 'Leave out the people you hid' : 'Also show the people you hid as not important'}
+    >
+      {showHiddenPeople ? <EyeOff size={15} /> : <Eye size={15} />}
+      <span>{showHiddenPeople ? 'Hide' : 'Show'} Hidden ({hiddenCount})</span>
+    </button>
+  ) : null;
 
   const mergePeopleButton = people.length >= 2 ? (
     <button
@@ -1401,6 +1479,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
               backgroundColor: 'var(--bg-surface-elevated)',
             }}>
               {showAllPeopleToggle}
+              {showHiddenToggle}
               {mergePeopleButton}
               {confirmMergeButton}
               {detectFacesButton}
@@ -1422,6 +1501,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
           {peopleSearchInput}
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
             {showAllPeopleToggle}
+            {showHiddenToggle}
             {mergePeopleButton}
             {confirmMergeButton}
             {detectFacesButton}
@@ -1535,7 +1615,7 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
           }}>
             <Search size={28} color="var(--text-muted)" />
             <span style={{ color: 'var(--text-muted)', fontSize: '0.9rem' }}>
-              No people match "{peopleSearchQuery}".
+              {peopleSearchQuery.trim() ? `No people match "${peopleSearchQuery}".` : 'No people to show. Try Show All or Show Hidden.'}
             </span>
           </div>
         ) : (
@@ -1588,8 +1668,22 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
                     position: 'relative',
                     height: '100%',
                     boxSizing: 'border-box',
+                    opacity: person.isHidden ? 0.55 : 1,
                   }}
                 >
+                  <button
+                    className="btn btn-ghost btn-icon"
+                    style={{ position: 'absolute', top: '6px', right: '6px', width: isMobile ? '40px' : '28px', height: isMobile ? '40px' : '28px', padding: 0, color: 'var(--text-muted)' }}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      libraryStore.setPersonHidden(person.id, !person.isHidden);
+                      setMergeSelection((prev) => prev.filter((id) => id !== person.id));
+                    }}
+                    title={person.isHidden ? `Unhide ${person.name}` : `Hide ${person.name} (not important)`}
+                    aria-label={person.isHidden ? `Unhide ${person.name}` : `Hide ${person.name}`}
+                  >
+                    {person.isHidden ? <Eye size={15} /> : <EyeOff size={15} />}
+                  </button>
                   {/* Zoomed Face Avatar with Change Cover Action */}
                   <div style={{
                     position: 'relative',
@@ -1736,12 +1830,6 @@ export const PeopleView: React.FC<PeopleViewProps> = ({
           personB={mergeModalPair.personB}
           allPeople={people}
           photos={photos}
-          onOpenConflictPhoto={(conflictPhoto) => {
-            setMergeModalPair(null);
-            setMergeSelection([]);
-            setIsMergeMode(false);
-            onSelectPhoto(conflictPhoto);
-          }}
           onClose={() => {
             setMergeModalPair(null);
             setMergeSelection([]);

@@ -214,17 +214,17 @@ describe('MergePeopleModal: choosing the second person', () => {
     const p = base();
     const host = mount(React.createElement(MergePeopleModal, p));
     const input = $(host, '[data-testid="person-picker-input"]') as HTMLInputElement;
-    expect(host.textContent).not.toContain('Valid merge'); // nothing pre-selected any more
+    expect(host.querySelector('[data-testid="merge-summary"]')).toBeNull(); // nothing pre-selected any more
     expect($(host, 'button[type="submit"]').hasAttribute('disabled')).toBe(true);
 
     typeInto(input, 'be');
     await pressEnter(input);
     expect(store.mergePeople).not.toHaveBeenCalled();
-    expect(host.textContent).toContain('Valid merge');
+    expect(host.querySelector('[data-testid="merge-summary"]')).not.toBeNull();
     expect(host.textContent).toContain('Keep: Beatrice');
 
     await pressEnter(input); // the first match is now the selected person -> confirm
-    expect(store.mergePeople).toHaveBeenCalledWith('p_a', 'p_bea', 'Anna');
+    expect(store.mergePeople).toHaveBeenCalledWith('p_bea', 'p_a', 'Beatrice'); // A goes into B, and B's name is the default
     expect(p.onClose).toHaveBeenCalled();
   });
 
@@ -235,19 +235,27 @@ describe('MergePeopleModal: choosing the second person', () => {
     await clickAsync(bob);
     expect(store.mergePeople).not.toHaveBeenCalled();
     await clickAsync($(host, 'button[type="submit"]'));
-    expect(store.mergePeople).toHaveBeenCalledWith('p_a', 'p_bob', 'Anna');
+    expect(store.mergePeople).toHaveBeenCalledWith('p_bob', 'p_a', 'Bob');
   });
 
-  it('Enter does not merge when the two people appear in the same photo', async () => {
-    store.canMergePeople.mockReturnValue({ canMerge: false, conflictPhotoName: 'x.jpg' } as any);
+  it('does not default to an automatic "Person N" name over a real one', async () => {
+    const auto = person('p_n', 'Person 12');
+    const p = { ...base(), personB: auto, allPeople: [personA, auto] };
+    const host = mount(React.createElement(MergePeopleModal, p));
+    await clickAsync($(host, 'button[type="submit"]'));
+    expect(store.mergePeople).toHaveBeenCalledWith('p_n', 'p_a', 'Anna');
+  });
+
+  it('still merges people who share a photo, and says what happens to the extra face', async () => {
+    store.getMergeConflictPhotos.mockReturnValue([{ id: 'x' }]);
     const p = base();
     const host = mount(React.createElement(MergePeopleModal, p));
     const input = $(host, '[data-testid="person-picker-input"]') as HTMLInputElement;
     typeInto(input, 'bob');
     await pressEnter(input);
+    expect(host.textContent).toContain('becomes unknown');
     await pressEnter(input);
-    expect(store.mergePeople).not.toHaveBeenCalled();
-    expect(host.textContent).toContain('Cannot merge');
+    expect(store.mergePeople).toHaveBeenCalledWith('p_bob', 'p_a', 'Bob');
   });
 
   it('keeps the fixed second person when the caller supplies one (no picker)', () => {

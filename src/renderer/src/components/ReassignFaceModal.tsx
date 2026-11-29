@@ -5,13 +5,15 @@ import { DetectedFace, Person, Photo } from '../../../types';
 import { FaceAvatar } from './FaceAvatar';
 import { PersonPicker } from './PersonPicker';
 import { libraryStore } from '../services/libraryStore';
-import { notifyError } from '../services/notifications';
+import { notify, notifyError } from '../services/notifications';
 
 interface ReassignFaceModalProps {
   face: DetectedFace;
   photo: Photo;
   currentPersonName?: string;
   people?: Person[];
+  /** Move all of these faces at once (`face` / `photo` are the first of them, shown as the preview). */
+  faceIds?: string[];
   onClose: () => void;
   onSuccess?: () => void;
 }
@@ -21,9 +23,11 @@ export const ReassignFaceModal: React.FC<ReassignFaceModalProps> = ({
   photo,
   currentPersonName = 'Unknown Person',
   people,
+  faceIds,
   onClose,
   onSuccess,
 }) => {
+  const bulkCount = faceIds?.length ?? 0;
   const personList = people || libraryStore.getState().people || [];
   // Available existing people: excludes the person already assigned, and excludes
   // generic auto-generated placeholders ("Person 3") — those aren't a real person
@@ -57,17 +61,19 @@ export const ReassignFaceModal: React.FC<ReassignFaceModalProps> = ({
     setPendingLabel(
       'person' in target && mergeEntirePerson && face.personId
         ? `Merging "${currentPersonName}" into "${targetName}"...`
-        : `Assigning this face to "${targetName}"...`
+        : `Assigning ${bulkCount ? `${bulkCount} faces` : 'this face'} to "${targetName}"...`
     );
     try {
-      if ('person' in target && mergeEntirePerson && face.personId) {
-        const check = libraryStore.canMergePeople(target.person.id, face.personId);
-        if (!check.canMerge) {
-          setErrorMessage(
-            `Can't merge: "${currentPersonName}" and "${target.person.name}" both appear in photo "${check.conflictPhotoName}" — one photo can't have two faces of the same person.`
-          );
+      if (faceIds) {
+        const result = await libraryStore.reassignFacesToPerson(faceIds, 'person' in target ? target.person.id : target.newName);
+        if (result.moved + result.unknown === 0) {
+          setErrorMessage(result.error || 'Failed to reassign the faces.');
           return;
         }
+        const unknownNote = result.unknown > 0 ? ` ${result.unknown} became unknown: "${targetName}" is already in ${result.unknown === 1 ? 'that photo' : 'those photos'}.` : '';
+        if (result.failed > 0) notify('warning', `Moved ${result.moved} to "${targetName}".${unknownNote} ${result.failed} stayed. ${result.error ?? ''}`);
+        else notify('info', `Moved ${result.moved} photo${result.moved === 1 ? '' : 's'} to "${targetName}".${unknownNote}`);
+      } else if ('person' in target && mergeEntirePerson && face.personId) {
         if (!(await libraryStore.mergePeople(target.person.id, face.personId))) {
           setErrorMessage('Merge failed.');
           return;
@@ -82,6 +88,7 @@ export const ReassignFaceModal: React.FC<ReassignFaceModalProps> = ({
           setErrorMessage(result.error || 'Failed to reassign face.');
           return;
         }
+        if (result.madeUnknown) notify('info', `"${targetName}" is already in this photo, so this face is now unknown.`);
       }
     } catch (err) {
       setErrorMessage('Could not complete the change — see the error notice.');
@@ -156,7 +163,7 @@ export const ReassignFaceModal: React.FC<ReassignFaceModalProps> = ({
               <UserCheck size={18} />
             </div>
             <h3 style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
-              Assign Face to Person
+              {bulkCount > 1 ? `Assign ${bulkCount} Faces to Person` : 'Assign Face to Person'}
             </h3>
           </div>
           <button className="btn btn-ghost btn-icon" onClick={onClose} title="Close">
@@ -197,7 +204,7 @@ export const ReassignFaceModal: React.FC<ReassignFaceModalProps> = ({
                 {currentPersonName}
               </div>
               <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: '4px' }}>
-                Photo: <span style={{ fontFamily: 'var(--font-mono)' }}>{photo.fileName}</span>
+                {bulkCount > 1 ? `${bulkCount} selected photos` : <>Photo: <span style={{ fontFamily: 'var(--font-mono)' }}>{photo.fileName}</span></>}
               </div>
             </div>
           </div>
@@ -226,7 +233,7 @@ export const ReassignFaceModal: React.FC<ReassignFaceModalProps> = ({
           ) : (
             <>
               {/* Optional: move the WHOLE current person into whoever is picked (instead of just this face). Set BEFORE picking. */}
-              {currentPerson && (
+              {currentPerson && !faceIds && (
                 <label
                   style={{
                     display: 'flex',

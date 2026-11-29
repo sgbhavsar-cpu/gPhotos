@@ -47,6 +47,21 @@ describe('merge conflict fix', () => {
     expect(await store.mergePeople('A', 'B')).toBe(true);
   });
 
+  it('merging people who share photos keeps the target face and leaves the other one unknown, even after re-clustering', async () => {
+    expect(await store.mergePeople('A', 'B')).toBe(true);
+    await store.backgroundClusterChain;
+    const ids = (photoId: string) => store.state.photos.find((p: any) => p.id === photoId).faces.map((f: any) => f.personId);
+    expect([ids('p1'), ids('p2'), ids('p3')]).toEqual([['A', undefined], ['A', undefined], ['A']]);
+    expect(store.state.people.map((p: any) => p.id)).toEqual(['A']);
+  });
+
+  it('moving a face to somebody already in the photo makes that face unknown', async () => {
+    const r = await store.reassignFaceToPerson('f2', 'A');
+    expect(r).toEqual({ success: true, madeUnknown: true });
+    expect(store.state.photos.find((p: any) => p.id === 'p1').faces.map((f: any) => f.personId)).toEqual(['A', undefined]);
+    expect(store.state.faces.find((f: any) => f.id === 'f2').rejectedPersonIds).toEqual(['B']);
+  });
+
   it('with no conflict it changes nothing', () => {
     expect(store.markPersonUnknownWhereBothAppear('B', 'A')).toBe(2);
     expect(store.markPersonUnknownWhereBothAppear('B', 'A')).toBe(0);

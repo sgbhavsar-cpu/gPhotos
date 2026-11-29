@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { getDb, getGlobalDb, getDbForLibraryPath, runInTransaction, resolveDbForPhoto, bumpFacesPeopleRevision } from './db';
 import { Photo, Person, DetectedFace, Album, AlbumChapter, ExifMetadata, LocationMetadata, PhotoContentEntry } from '../../types';
+import { logger } from './logger';
 
 function toBool(v: any): boolean {
   return v === 1 || v === true;
@@ -600,23 +601,55 @@ function rowToPerson(row: any): Person {
     faceCount: row.face_count ?? 0,
     photoCount: row.photo_count ?? 0,
     createdAt: row.created_at,
+    ...(row.is_hidden ? { isHidden: true } : {}),
   };
 }
 
 const UPSERT_PERSON_SQL = `
-  INSERT INTO people (id, name, cover_face_id, cover_photo_id, face_count, photo_count, created_at)
-  VALUES (@id, @name, @coverFaceId, @coverPhotoId, @faceCount, @photoCount, @createdAt)
+  INSERT INTO people (id, name, cover_face_id, cover_photo_id, face_count, photo_count, created_at, is_hidden)
+  VALUES (@id, @name, @coverFaceId, @coverPhotoId, @faceCount, @photoCount, @createdAt, @isHidden)
   ON CONFLICT(id) DO UPDATE SET
     name=excluded.name, cover_face_id=excluded.cover_face_id, cover_photo_id=excluded.cover_photo_id,
-    face_count=excluded.face_count, photo_count=excluded.photo_count, created_at=excluded.created_at
+    face_count=excluded.face_count, photo_count=excluded.photo_count, created_at=excluded.created_at,
+    is_hidden=excluded.is_hidden
 `;
 
 // People are stored in the global (library-independent) database — a name a
 // user has assigned to someone must stay recognizable across every library
 // folder they open, not be scoped to just the one active when it was set.
 
+const isAutoPersonName = (name: string) => /^Person(\s+\d+)?$/i.test(name);
+
+/**
+ * Writes to main.log every change a write is about to make to somebody's name (old, new, and which code path wrote it), so a
+ * name that "turns back into Person N" can be traced. `removeMissing` = the write replaces the whole registry.
+ * Brand-new or dropped automatic "Person N" entries are normal scanning noise and are not listed.
+ */
+function logNameChanges(db: DatabaseSync, incoming: Array<{ id: string; name: string }>, removeMissing = false): void {
+  const changes: Array<{ id: string; from: string | null; to: string | null }> = [];
+  const find = db.prepare('SELECT name FROM people WHERE id = ?');
+  for (const p of incoming) {
+    const old = (find.get(p.id) as { name: string } | undefined)?.name;
+    if (old === undefined ? !isAutoPersonName(p.name) : old !== p.name) changes.push({ id: p.id, from: old ?? null, to: p.name });
+  }
+  if (removeMissing) {
+    const kept = new Set(incoming.map((p) => p.id));
+    for (const row of db.prepare('SELECT id, name FROM people').all() as Array<{ id: string; name: string }>) {
+      if (!kept.has(row.id) && !isAutoPersonName(row.name)) changes.push({ id: row.id, from: row.name, to: null });
+    }
+  }
+  if (changes.length === 0) return;
+  // Frames 0-2 are the Error line, this function and the writer; the next ones say who asked for the write.
+  const via = (new Error().stack ?? '').split('\n').slice(2, 7)
+    .map((line) => line.trim().replace(/^at /, '').replace(/\(.*[\\/]/, '('))
+    .join(' <- ');
+  const lines = changes.slice(0, 100).map((c) => `${c.from === null ? '(new)' : `"${c.from}"`} -> ${c.to === null ? '(removed)' : `"${c.to}"`} [${c.id}]`);
+  logger.info('PeopleNames', `${changes.length} name change(s) via ${via}\n  ${lines.join('\n  ')}`);
+}
+
 export function upsertPerson(person: Person): void {
   bumpFacesPeopleRevision();
+  logNameChanges(getGlobalDb(), [person]);
   getGlobalDb()
     .prepare(UPSERT_PERSON_SQL)
     .run({
@@ -627,6 +660,7 @@ export function upsertPerson(person: Person): void {
       faceCount: person.faceCount ?? 0,
       photoCount: person.photoCount ?? 0,
       createdAt: person.createdAt,
+      isHidden: person.isHidden ? 1 : 0,
     } as any);
 }
 
@@ -634,6 +668,7 @@ export function upsertPeople(people: Person[]): void {
   if (people.length === 0) return;
   bumpFacesPeopleRevision();
   const db = getGlobalDb();
+  logNameChanges(db, people);
   runInTransaction(() => {
     const stmt = db.prepare(UPSERT_PERSON_SQL);
     for (const person of people) {
@@ -645,6 +680,7 @@ export function upsertPeople(people: Person[]): void {
         faceCount: person.faceCount ?? 0,
         photoCount: person.photoCount ?? 0,
         createdAt: person.createdAt,
+        isHidden: person.isHidden ? 1 : 0,
       } as any);
     }
   }, db);
@@ -659,12 +695,15 @@ export function getAllPeople(): Person[] {
 /** Deletes a person globally and unassigns their faces in the CURRENTLY ACTIVE library only. */
 export function deletePerson(personId: string): void {
   bumpFacesPeopleRevision();
+  const old = getGlobalDb().prepare('SELECT name FROM people WHERE id = ?').get(personId) as { name: string } | undefined;
+  if (old && !isAutoPersonName(old.name)) logger.info('PeopleNames', `deleted "${old.name}" [${personId}]`);
   getGlobalDb().prepare('DELETE FROM people WHERE id = ?').run(personId);
   getDb().prepare('UPDATE faces SET person_id = NULL, is_confirmed = 0 WHERE person_id = ?').run(personId);
 }
 
 export function renamePerson(personId: string, name: string): void {
   bumpFacesPeopleRevision();
+  logNameChanges(getGlobalDb(), [{ id: personId, name }]);
   getGlobalDb().prepare('UPDATE people SET name = ? WHERE id = ?').run(name, personId);
 }
 
@@ -683,6 +722,7 @@ export function replaceAllPeople(people: Person[], options?: { allowEmpty?: bool
     if (existing > 0) return;
   }
   bumpFacesPeopleRevision();
+  logNameChanges(db, people, true);
   runInTransaction(() => {
     db.exec('DELETE FROM people');
     const peopleStmt = db.prepare(UPSERT_PERSON_SQL);
@@ -695,6 +735,7 @@ export function replaceAllPeople(people: Person[], options?: { allowEmpty?: bool
         faceCount: person.faceCount ?? 0,
         photoCount: person.photoCount ?? 0,
         createdAt: person.createdAt,
+        isHidden: person.isHidden ? 1 : 0,
       } as any);
     }
   }, db);

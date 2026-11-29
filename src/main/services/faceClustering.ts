@@ -339,6 +339,8 @@ function assignedIn(state: ClusterState, photoId: string): Map<string, DetectedF
   return m;
 }
 
+const isNamed = (p?: Person) => !!p && !/^Person(\s+\d+)?$/i.test(p.name.trim());
+
 /** The old per-face loop body: give an unassigned face a person (or a new one / none). */
 function assignFace(state: ClusterState, face: DetectedFace, threshold: number, allowNewClusters: boolean): void {
   const assignedInThisPhoto = assignedIn(state, face.photoId);
@@ -359,7 +361,10 @@ function assignFace(state: ClusterState, face: DetectedFace, threshold: number, 
     // renderer session's own reconciliation) inventing "the same" new
     // person for the same unassigned face must derive the same id, or the
     // merge-only people upsert (never deletes) keeps both as duplicates.
-    const newPersonId = `person_${face.id}`;
+    // ...unless that id already belongs to somebody with a real name (this face seeded them and was later taken away):
+    // reusing it would replace their name with "Person N".
+    let newPersonId = `person_${face.id}`;
+    for (let n = 2; isNamed(state.peopleMap.get(newPersonId)); n++) newPersonId = `person_${face.id}_${n}`;
     const newPerson: Person = {
       id: newPersonId,
       name: `Person ${state.nextPersonIndex}`,

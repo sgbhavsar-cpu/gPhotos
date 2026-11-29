@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useMemo, useCallback, useDeferredValue } from 'react';
+import { isIgnoredFace } from '../../../types';
 import { useEscapeLayer } from '../services/escapeStack';
 import L from 'leaflet';
 import {
@@ -1089,7 +1090,7 @@ export const PlacesMapView: React.FC<PlacesMapViewProps> = ({
                       alt={photo.fileName}
                       style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                     />
-                    {photo.faces && photo.faces.length > 0 && (
+                    {photo.faces?.some((f) => !isIgnoredFace(f)) && (
                       <div
                         style={{
                           position: 'absolute',
@@ -1104,7 +1105,7 @@ export const PlacesMapView: React.FC<PlacesMapViewProps> = ({
                           fontWeight: 600,
                         }}
                       >
-                        👤 {photo.faces.length}
+                        👤 {photo.faces.filter((f) => !isIgnoredFace(f)).length}
                       </div>
                     )}
                   </div>
